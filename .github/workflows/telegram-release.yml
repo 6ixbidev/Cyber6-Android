@@ -89,6 +89,7 @@ jobs:
           lines += ["", "Android 7.0+" if platform == "Android" else "Windows 10/11",
                     "", "تغییرات این نسخه:"]
           lines += [html.escape(b) for b in fa]
+          lines += ["", "اندروید ۷٫۰ به بالا" if platform == "Android" else "ویندوز ۱۰/۱۱"]
           if platform == "Android":
               lines += ["", "⚠️ اگه Play Protect جلوی نصب رو گرفت: More details ← Install anyway"]
           lines += ["",
