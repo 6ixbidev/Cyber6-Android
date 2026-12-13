@@ -1,0 +1,6 @@
+* Ad blocker for YouTube, Spotify, SoundCloud and websites
+* Smarter recovery: ping test before switching configs
+* WireGuard/MASQUE endpoint and SNI rescan on stalled connections
+* Separate MASQUE Endpoint and SNI scan pages
+* Full per-app tunnel list on Xiaomi, selected apps on top
+* Notification fixes and instant back during ping tests
