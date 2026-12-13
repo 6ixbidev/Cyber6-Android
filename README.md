@@ -17,6 +17,15 @@
   <a href="https://t.me/the6ixbiprojects"><img src="https://img.shields.io/badge/Telegram-6ixbi%20Projects-2CA5E0" alt="Telegram"></a>
 </p>
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/v2ray-home.jpg" width="200" alt="V2Ray home">
+  <img src="docs/screenshots/wireguard-home.jpg" width="200" alt="WireGuard home">
+  <img src="docs/screenshots/wireguard-import.jpg" width="200" alt="WireGuard import">
+  <img src="docs/screenshots/masque-import.jpg" width="200" alt="MASQUE import">
+</p>
+
 ## Download
 
 Get the APK for your device from the
