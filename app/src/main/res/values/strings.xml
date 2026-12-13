@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cyber6</string>
+    <string name="widget_description">Connect or disconnect Cyber6</string>
+    <string name="tile_label">Cyber6</string>
+    <string name="widget_small_label">Cyber6 1×1</string>
+    <string name="widget_medium_label">Cyber6 1×2</string>
+    <string name="widget_large_label">Cyber6 2×2</string>
+</resources>

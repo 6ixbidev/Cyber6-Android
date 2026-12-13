@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cyber6 v1.3.6 — network security policy.
+
+  Default posture is UNCHANGED from the platform default the
+  app has always run under (targetSdk 34, no opt-in anywhere):
+  cleartext HTTP is refused for every host. That refusal is
+  what the v0.9.2 fix relied on (the old http://ip-api.com
+  lookup died on it, by design of the platform).
+
+  The ONE exemption is loopback. Since v1.0 the Xray traffic
+  monitor polls the core's metrics endpoint at
+  http://127.0.0.1:<port>/debug/vars with HttpURLConnection —
+  and 127.0.0.1 is NOT exempt from the platform's cleartext
+  policy, so on the phone every poll threw "Cleartext HTTP
+  traffic to 127.0.0.1 not permitted" before a single byte
+  moved, while the desktop rig (plain JVM, no Android policy)
+  read the same endpoint fine. That is the v1.3.3–v1.3.5
+  "Download/Upload = —" field failure (core/XRAY.md §14).
+
+  Loopback traffic never leaves the device, so permitting
+  cleartext to 127.0.0.1 / localhost only re-opens exactly
+  the metrics poll — cleartext to the internet stays refused.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

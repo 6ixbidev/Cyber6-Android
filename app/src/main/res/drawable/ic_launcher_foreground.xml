@@ -1,0 +1,142 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Cyber6 mark - the ONLY source of the logo geometry.
+  C+6 monogram in the neon-tube language, FIXED after the v0.9.3
+  on-device defects (MIUI launcher): (1) the whole mark now spans
+  only ~59% of the 108-unit canvas, perfectly centred, so even a
+  1.5x centre-crop launcher keeps the complete C and 6 visible;
+  (2) the inner glyph is an unmistakable digit "6": one straight
+  stem, tangent-attached to a full circular bowl (centre 53.5,60
+  r=10.6), so the bowl centre is an exact circle. A minimal katana
+  grip and tsuba extend from the stem top; the neon stem is the blade.
+  Outer "C": arc centre 54,54 r=24.5, gap on the right between
+  -50 and +50 degrees. Layered strokes fake the neon glow
+  (deep-blue halo -> mid glow -> #00CFFF core -> pale hot centre).
+  The legacy PNG mipmaps and docs/logo-preview.png are rendered
+  from this same geometry.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- outer halo -->
+    <path
+        android:pathData="M69.75,72.77 A24.5,24.5 0 1,1 69.75,35.23"
+        android:strokeColor="#005AA8"
+        android:strokeAlpha="0.30"
+        android:strokeWidth="15"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M59.00,37.50 L45.50,53.05"
+        android:strokeColor="#005AA8"
+        android:strokeAlpha="0.30"
+        android:strokeWidth="12"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M64.10,60.00 A10.6,10.6 0 1,0 42.90,60.00 A10.6,10.6 0 1,0 64.10,60.00"
+        android:strokeColor="#005AA8"
+        android:strokeAlpha="0.30"
+        android:strokeWidth="12"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+
+    <!-- mid glow -->
+    <path
+        android:pathData="M69.75,72.77 A24.5,24.5 0 1,1 69.75,35.23"
+        android:strokeColor="#0095E8"
+        android:strokeAlpha="0.50"
+        android:strokeWidth="10.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M59.00,37.50 L45.50,53.05"
+        android:strokeColor="#0095E8"
+        android:strokeAlpha="0.50"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M64.10,60.00 A10.6,10.6 0 1,0 42.90,60.00 A10.6,10.6 0 1,0 64.10,60.00"
+        android:strokeColor="#0095E8"
+        android:strokeAlpha="0.50"
+        android:strokeWidth="8.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+
+    <!-- neon core #00CFFF -->
+    <path
+        android:pathData="M69.75,72.77 A24.5,24.5 0 1,1 69.75,35.23"
+        android:strokeColor="#00CFFF"
+        android:strokeWidth="7.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M59.00,37.50 L45.50,53.05"
+        android:strokeColor="#00CFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M64.10,60.00 A10.6,10.6 0 1,0 42.90,60.00 A10.6,10.6 0 1,0 64.10,60.00"
+        android:strokeColor="#00CFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+
+    <!-- hot centre highlight -->
+    <path
+        android:pathData="M69.75,72.77 A24.5,24.5 0 1,1 69.75,35.23"
+        android:strokeColor="#D8F9FF"
+        android:strokeAlpha="0.95"
+        android:strokeWidth="2.8"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M59.00,37.50 L45.50,53.05"
+        android:strokeColor="#D8F9FF"
+        android:strokeAlpha="0.95"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M64.10,60.00 A10.6,10.6 0 1,0 42.90,60.00 A10.6,10.6 0 1,0 64.10,60.00"
+        android:strokeColor="#D8F9FF"
+        android:strokeAlpha="0.95"
+        android:strokeWidth="2.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+
+    <!-- minimal katana grip + tsuba; neon stem above is the blade -->
+    <group
+        android:pivotX="60.8"
+        android:pivotY="35.4"
+        android:rotation="49">
+        <path
+            android:pathData="M55.95,35.40 A4.85,1.37 0 1,0 65.65,35.40 A4.85,1.37 0 1,0 55.95,35.40"
+            android:strokeColor="#00CFFF"
+            android:strokeWidth="1.15"
+            android:fillColor="#00000000" />
+    </group>
+    <path
+        android:pathData="M62.20,33.80 L68.80,26.20"
+        android:strokeColor="#00375C"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M62.20,33.80 L68.80,26.20"
+        android:strokeColor="#006EAD"
+        android:strokeWidth="2.5"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+    <path
+        android:pathData="M62.65,30.50 L65.35,32.90 M64.35,28.50 L67.05,30.90 M66.05,26.50 L68.75,28.90"
+        android:strokeColor="#E1FAFF"
+        android:strokeWidth="0.62"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000" />
+</vector>

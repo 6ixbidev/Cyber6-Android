@@ -1,0 +1,12 @@
+*.apk
+*.aab
+*.idsig
+release/
+build-manual/
+core/spike/
+core/xray/
+core/masque/
+*.keystore
+*.jks
+keystore-password.txt
+local.properties

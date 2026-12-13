@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Cyber6: framework themes mirroring the in-code Ui palette.
+         DARK is the default (pure black). LIGHT (pure white) is
+         applied per-activity in code (AppSettings.applyTo) when the
+         user picks the light theme, so AlertDialogs and window
+         chrome follow the same theme as the programmatic UI. -->
+    <style name="Theme.Cyber6" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#000000</item>
+        <item name="android:statusBarColor">#000000</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:colorAccent">#00CFFF</item>
+        <item name="android:textColorPrimary">#FFFFFF</item>
+        <item name="android:textColorSecondary">#9AA7B4</item>
+    </style>
+    <style name="Theme.Cyber6.Light" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#FFFFFF</item>
+        <item name="android:statusBarColor">#FFFFFF</item>
+        <item name="android:navigationBarColor">#FFFFFF</item>
+        <item name="android:colorAccent">#0091C8</item>
+        <item name="android:textColorPrimary">#0A151D</item>
+        <item name="android:textColorSecondary">#43596A</item>
+    </style>
+</resources>

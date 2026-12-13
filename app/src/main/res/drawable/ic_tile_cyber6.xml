@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- QS tile version of the Cyber6 katana C+6 mark: single-colour
+     strokes, because the system tints tile icons. Same geometry
+     as ic_launcher_foreground, scaled to fill the tile. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="1.45"
+        android:scaleY="1.45">
+        <path
+            android:pathData="M69.75,72.77 A24.5,24.5 0 1,1 69.75,35.23"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="7.5"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+        <path
+            android:pathData="M59.00,37.50 L45.50,53.05"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="6"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+        <path
+            android:pathData="M64.10,60.00 A10.6,10.6 0 1,0 42.90,60.00 A10.6,10.6 0 1,0 64.10,60.00"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="6"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+        <group
+            android:pivotX="60.8"
+            android:pivotY="35.4"
+            android:rotation="49">
+            <path
+                android:pathData="M55.95,35.40 A4.85,1.37 0 1,0 65.65,35.40 A4.85,1.37 0 1,0 55.95,35.40"
+                android:strokeColor="#FFFFFF"
+                android:strokeWidth="1.6"
+                android:fillColor="#00000000" />
+        </group>
+        <path
+            android:pathData="M62.20,33.80 L68.80,26.20"
+            android:strokeColor="#FFFFFF"
+            android:strokeWidth="4.2"
+            android:strokeLineCap="round"
+            android:fillColor="#00000000" />
+    </group>
+</vector>
