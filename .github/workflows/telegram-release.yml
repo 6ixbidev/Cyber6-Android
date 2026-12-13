@@ -24,12 +24,17 @@ on:
         required: false
         type: string
         default: Android
+      files_only:
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   telegram:
     runs-on: ubuntu-latest
     steps:
       - name: Send release photo posts to Telegram channel
+        if: ${{ !inputs.files_only }}
         env:
           BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           RELEASE_NAME: ${{ github.event.release.name || inputs.name }}
@@ -122,7 +127,14 @@ jobs:
             curl -s "http://localhost:8081/bot$BOT_TOKEN/getMe" | grep -q '"ok":true' && break
             sleep 2
           done
-          ASSETS=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$TAG" | python3 -c "import json,sys; [print(a['name'], a['browser_download_url']) for a in json.load(sys.stdin)['assets'] if a['name'].endswith(('.apk','.exe'))]")
+          for try in $(seq 1 30); do
+            ASSETS=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/tags/$TAG" | python3 -c "import json,sys; [print(a['name'], a['browser_download_url']) for a in json.load(sys.stdin)['assets'] if a['name'].endswith(('.apk','.exe')) and a.get('state')=='uploaded']")
+            COUNT=$(printf '%s' "$ASSETS" | grep -c . || true)
+            echo "assets ready: $COUNT"
+            [ "$COUNT" -ge 3 ] && break
+            sleep 10
+          done
+          [ -n "$ASSETS" ] || { echo "no release assets found"; exit 1; }
           i=0; MEDIA='['; ARGS=()
           while read -r NAME URL; do
             curl -fL -o "$NAME" "$URL"
