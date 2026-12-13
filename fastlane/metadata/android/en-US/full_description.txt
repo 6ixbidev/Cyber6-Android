@@ -1,0 +1,34 @@
+Cyber6 is a free and open-source Android client that brings three proxy
+transports into one app: V2Ray, WireGuard/AmneziaWG and MASQUE.
+
+Features:
+
+* V2Ray — VLESS, VMess, Trojan and Shadowsocks on Xray-core, in the
+  v2rayNG style (VpnService TUN to tun2socks to Xray SOCKS inbound);
+  Hysteria2 and TUIC run on sing-box.
+* WireGuard / AmneziaWG / WARP — real-handshake endpoint scanner over
+  address ranges (no fixed seed IPs), one-tap free Cloudflare WARP
+  profile fetch, auto-scan on connect and on network change.
+* MASQUE — Cloudflare WARP transport (usque) with H2/H3 profile fetch
+  and separate endpoint and SNI scanners.
+* Smart Connect — ping-tests the configs in your selected group and
+  connects to the fastest responder; if a connection stalls, it
+  ping-tests first and only switches when the current config is dead.
+* Subscriptions with auto-update, QR import, clipboard/file import and
+  config export.
+* Per-app tunnel, Iran mode (Iranian sites go direct), custom routing
+  rules and an ad blocker for ad domains.
+* Proxy mode (SOCKS5/HTTP), Share VPN over your local network, kill
+  switch, quick-settings tile, home-screen widgets and auto-connect
+  on boot.
+* Speed test, live traffic stats, per-protocol usage charts, backup
+  and restore.
+* Persian and English interface, dark/light/system themes.
+
+Cyber6 is a client only: bring your own configs or subscriptions, or
+fetch a free WARP/MASQUE profile from Cloudflare inside the app. It
+has no accounts, no ads and no tracking.
+
+Source code: https://github.com/6ixbidev/Cyber6-Android
+Windows version: https://github.com/6ixbidev/Cyber6-Windows
+Telegram channel: https://t.me/the6ixbiprojects
