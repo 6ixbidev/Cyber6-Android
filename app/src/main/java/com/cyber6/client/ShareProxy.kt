@@ -75,12 +75,20 @@ class ShareProxyService : Service() {
         FeatureStore.setShareLan(this, false)
         stopServers()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        runCatching {
+            getSystemService(NotificationManager::class.java).cancel(77)
+        }
         stopSelf()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
         stopServers()
+        // v3.0.7: never leave the Share notification behind.
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching {
+            getSystemService(NotificationManager::class.java).cancel(77)
+        }
         super.onDestroy()
     }
 

@@ -115,6 +115,9 @@ class MasqueVpnService : VpnService() {
     @Volatile private var startedAt: Long = 0L
     // v1.9.3: notification Pause/Resume + location line.
     @Volatile private var paused = false
+    // v3.0.5: once stopping/destroyed, never re-post the
+    // notification (MIUI kept the re-posted one after close).
+    @Volatile private var notifAlive = false
     @Volatile private var notifLocation: String? = null
     @Volatile private var notifText: String = "Connecting…"
     @Volatile private var notifSpeedLine: String? = null
@@ -138,12 +141,27 @@ class MasqueVpnService : VpnService() {
     private val stopping = AtomicBoolean(false)
     private val heartbeatArmed = AtomicBoolean(false)
 
-    /** Diagnostic only: never auto-disconnects (user rule). */
+    /** v3.0.7: user removed the task -> stop (Pause exempt). */
     private fun armHeartbeat() {
         TaskGuardService.start(this)
         if (heartbeatArmed.compareAndSet(false, true)) {
-            TaskHeartbeat.watch(this, heartbeatArmed, "masque") {}
+            TaskHeartbeat.watch(this, heartbeatArmed, "masque") {
+                onTaskGone()
+            }
         }
+    }
+
+    private fun onTaskGone() {
+        if (paused) {
+            TaskDiag.log(this, "masque task gone: paused, keeping")
+            return
+        }
+        ExternalState.markIntentionalStop(this)
+        disarmHeartbeat()
+        notifAlive = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnNotification.cancelAllStale(this)
+        stopMasque()
     }
 
     private fun disarmHeartbeat() {
@@ -232,9 +250,8 @@ class MasqueVpnService : VpnService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Diagnostic only (user rule 2026-12-13): the app
-        // never auto-disconnects anything by itself.
-        TaskDiag.log(this, "masque onTaskRemoved (not stopping)")
+        TaskDiag.log(this, "masque onTaskRemoved paused=$paused")
+        onTaskGone()
         super.onTaskRemoved(rootIntent)
     }
 
@@ -245,8 +262,13 @@ class MasqueVpnService : VpnService() {
 
     override fun onDestroy() {
         statsRunning = false
-        if (!paused) ExternalState.markDisconnected(this)
-        runCatching { notificationManager().cancel(NOTIFICATION_ID) }
+        if (!paused) {
+            notifAlive = false
+            ExternalState.markDisconnected(this)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { notificationManager().cancel(NOTIFICATION_ID) }
+            VpnNotification.cancelAllStale(this)
+        }
         runCatching { Masquelib.stop() }
         runCatching { tunFd?.close() }
         tunFd = null
@@ -620,8 +642,10 @@ class MasqueVpnService : VpnService() {
             } finally {
                 stopping.set(false)
                 if (!pause) {
+                    notifAlive = false
                     ExternalState.markDisconnected(this)
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    VpnNotification.cancel(this)
                     stopSelf()
                 }
             }
@@ -629,10 +653,12 @@ class MasqueVpnService : VpnService() {
     }
 
     private fun dismissPaused(startId: Int) {
+        notifAlive = false
         paused = false
         ExternalState.setPaused(this, false)
         ExternalState.markDisconnected(this)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnNotification.cancel(this)
         stopSelf(startId)
     }
 
@@ -1111,6 +1137,7 @@ class MasqueVpnService : VpnService() {
     }
 
     private fun startForegroundWithNotification(text: String) {
+        notifAlive = true
         val notification = buildNotification(text)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -1128,6 +1155,7 @@ class MasqueVpnService : VpnService() {
     }
 
     private fun updateNotification(text: String) {
+        if (!notifAlive && !paused) return
         notifText = text
         if (!text.startsWith("Connected")) {
             notifSpeedLine = null
@@ -1145,7 +1173,7 @@ class MasqueVpnService : VpnService() {
             val upRate = ((upTotal - lastSpeedUp) / dt).toLong()
             notifSpeedLine = VpnNotification.speedLine(downRate, upRate)
             ExternalState.saveLive(this, downRate, upRate, downTotal, upTotal)
-            if (!paused && notifText.startsWith("Connected")) {
+            if (notifAlive && !paused && notifText.startsWith("Connected")) {
                 runCatching {
                     if (FeatureStore.shouldRefreshNotification(this)) notificationManager().notify(NOTIFICATION_ID, buildNotification(notifText))
                 }

@@ -151,6 +151,8 @@ class MainActivity : Activity() {
         var scrollTop: Int = 0,
         // v0.8: entrance-animation generation key (see applyFilter).
         var animKey: String = "",
+        // v3.0.9: group-chip rebuild cache (see buildGroupChips).
+        var chipKey: String = "",
         var autoSelectRow: View? = null,
         var autoSelectValue: TextView? = null
     )
@@ -177,6 +179,7 @@ class MainActivity : Activity() {
     private lateinit var connectBtn: ConnectButtonView
     private lateinit var statusTitle: TextView
     private lateinit var statusSub: TextView
+    private lateinit var retryBtn: TextView
     /** v1.3.4: the session duration, its own view beside the headline. */
     private lateinit var sessionTimer: TextView
     /** v1.3.4: buildUi's root frame — the splash overlay mounts here. */
@@ -375,6 +378,13 @@ class MainActivity : Activity() {
     private enum class AutoScanPhase {
         IDLE, DIRECT, STOPPING_FOR_SCAN, SCANNING, CONNECTING
     }
+    // v3.0.9: ONE explicit stage drives the hero label, so the
+    // MASQUE sequence can only ever read Scanning Endpoint ->
+    // Scanning SNI -> Connecting -> Connected. (Field report:
+    // SNI, then Connecting, then Endpoint again — the label was
+    // derived from several flags and the post-SNI refresh plus
+    // the validation state re-labelled the hero as Endpoint.)
+    private enum class AutoScanStage { NONE, ENDPOINT, SNI, CONNECTING }
     private data class AutoHit(
         val ip: String,
         val port: Int,
@@ -384,6 +394,7 @@ class MainActivity : Activity() {
         val candidate: ScanCandidate get() = ScanCandidate(ip, port)
     }
     private var autoScanPhase = AutoScanPhase.IDLE
+    private var autoScanStage = AutoScanStage.NONE
     private var autoScanProfileId = -1L
     private var autoScanHits: List<AutoHit> = emptyList()
     private var autoScanIndex = -1
@@ -443,6 +454,55 @@ class MainActivity : Activity() {
     private var recoveryPingOkUntil = 0L
     private var recoverySwitchAt = 0L
     private val recoveryScanAts = mutableMapOf<Long, MutableList<Long>>()
+    // v3.0.5 Connection-failed UX: yellow Checking before any
+    // red verdict, a stated reason, retry countdown + button.
+    private var healthChecking = false
+    private var healthFailReason = "" // "" | "no_internet" | "config"
+    private var healthRetryAt = 0L
+    private var healthSessionKey = ""
+    // v3.0.6: orange Scanning (WG/MASQUE recovery rescan) and
+    // red Connection failed when that scan finds nothing.
+    private var recoveryScanning = false
+    private var scanFailed = false
+    // v3.0.8: after a scan reconnects, the tunnel is traffic-
+    // validated before Connected/green is shown (field report:
+    // Connected with orange colour on a dead tunnel, then
+    // failed, then rescan). While validating the hero stays
+    // orange Scanning.
+    private var scanValidationPending = false
+    private var scanValidationToken = 0
+    // True while a validation-failed tunnel is being stopped
+    // before dialing the next scanned endpoint: the STOPPED
+    // transition must not end the flow in between.
+    private var scanValidationRetrying = false
+    // v3.0.7: meaningful-traffic baselines (keepalive bytes
+    // must not reset the idle clocks) + network-change rescan.
+    private var meaningfulDownBaseline = -1L
+    private var meaningfulUpBaseline = -1L
+    private var networkChangeAt = 0L
+    private var networkChangeSessionKey = ""
+
+    private fun clearHealthState() {
+        healthChecking = false
+        healthFailReason = ""
+        healthRetryAt = 0L
+    }
+
+    /**
+     * True unless there is clearly no underlying internet:
+     * no non-VPN network with INTERNET capability at all.
+     * A present-but-unvalidated network counts as internet
+     * (validation is unreliable on some carriers), so we
+     * never block a needed switch on a guess.
+     */
+    private fun hasUnderlyingInternet(): Boolean = runCatching {
+        val cm = Cyber6App.connectivity
+        cm.allNetworks.any { n ->
+            val caps = cm.getNetworkCapabilities(n) ?: return@any false
+            !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+    }.getOrDefault(true)
 
     /**
      * User rule (2026-12-09): connected health is judged ONLY by
@@ -454,6 +514,7 @@ class MainActivity : Activity() {
      */
     private fun updateDownloadStallState() {
         if (!connected) {
+            clearHealthState()
             downloadSessionKey = ""
             lastObservedDownTotal = -1L
             lastObservedUpTotal = -1L
@@ -469,26 +530,44 @@ class MainActivity : Activity() {
         val down = snap.downTotal
         if (key != downloadSessionKey) {
             downloadSessionKey = key
+            healthSessionKey = key
+            clearHealthState()
             lastObservedDownTotal = down
             lastObservedUpTotal = snap.upTotal
+            meaningfulDownBaseline = down
+            meaningfulUpBaseline = snap.upTotal
             lastDownloadChangeAt = now
             lastTrafficChangeAt = now
             downloadStalled = false
             return
         }
-        val trafficMoved = down != lastObservedDownTotal ||
-            snap.upTotal != lastObservedUpTotal
-        if (down != lastObservedDownTotal) {
-            lastObservedDownTotal = down
+        // v3.0.7: only meaningful movement (>= 1 KB since the
+        // baseline) resets the idle clocks. Keepalive/leak
+        // bytes on a dead tunnel used to reset them forever,
+        // so the WG/MASQUE rescan never became due and the
+        // hero sat red (field report 2026-12-14).
+        val downMoved = RecoveryPolicy.trafficMovedMeaningfully(
+            down - meaningfulDownBaseline)
+        val upMoved = RecoveryPolicy.trafficMovedMeaningfully(
+            snap.upTotal - meaningfulUpBaseline)
+        lastObservedDownTotal = down
+        lastObservedUpTotal = snap.upTotal
+        if (downMoved) {
+            meaningfulDownBaseline = down
             lastDownloadChangeAt = now
             downloadStalled = false
         } else if (down >= MIN_DOWNLOAD_BYTES &&
             now - lastDownloadChangeAt >= RecoveryPolicy.V2RAY_STALL_MS) {
             downloadStalled = true
         }
-        if (trafficMoved) {
-            lastObservedUpTotal = snap.upTotal
+        if (downMoved || upMoved) {
+            if (upMoved) meaningfulUpBaseline = snap.upTotal
             lastTrafficChangeAt = now
+            // Traffic moves on the new network: the tunnel is
+            // alive, never rescan/switch a working config.
+            if (networkChangeAt > 0L &&
+                networkChangeSessionKey == downloadSessionKey
+            ) networkChangeAt = 0L
         }
     }
 
@@ -505,6 +584,31 @@ class MainActivity : Activity() {
         }
         updateDownloadStallState()
         if (!connected) return false
+        // v3.0.5: while Checking (yellow) or waiting for the
+        // network, never red — red only on a config verdict.
+        if (healthSessionKey == downloadSessionKey &&
+            (healthChecking || healthFailReason == "no_internet")
+        ) return true
+        if (healthSessionKey == downloadSessionKey &&
+            healthFailReason == "config"
+        ) return false
+        // v3.0.8: WG/MASQUE scanner profile with AUTO-SCAN on
+        // never flashes red Connection failed before the
+        // rescan: the download-stall verdict (15 s) used to
+        // fire before the mid-session rescan was due (20 s
+        // both cards unmoved), so the hero went red, then
+        // orange Scanning, then green. The scan verdict
+        // decides: orange Scanning while it runs, red only
+        // when it finds nothing (scanFailed). Anti-loop cap /
+        // no-internet / generic WG keep their honest states
+        // via healthFailReason above.
+        val liveNow = liveProfile()
+        if (liveNow != null && RecoveryPolicy.suppressWgMasqueRed(
+                FeatureStore.autoScan(this),
+                isScannerProfile(liveNow),
+                healthFailReason
+            )
+        ) return true
         // A successful recovery ping proved the config alive:
         // stay green for its grace window even while idle.
         val now = System.currentTimeMillis()
@@ -548,72 +652,218 @@ class MainActivity : Activity() {
             autoScanPhase != AutoScanPhase.IDLE
         ) return
         if (PerAppStore.selection(this).downloadHealthExempt()) return
+        if (FeatureStore.proxyMode(this) &&
+            CoreState.engine != CoreEngine.MASQUE) return
         val live = liveProfile() ?: return
         val now = System.currentTimeMillis()
         val startedAt = CoreState.startedAtMillis
         if (startedAt <= 0L) return
         val sessionAge = now - startedAt
         updateDownloadStallState()
+        if (healthSessionKey != downloadSessionKey) {
+            healthSessionKey = downloadSessionKey
+            clearHealthState()
+        }
         val isV2ray = live.badge !in WG_BADGES &&
             live.badge != MasqueProfile.BADGE
+        val snap = TrafficMonitor.snapshot
         if (isV2ray) {
-            if (!FeatureStore.smartConnect(this)) return
-            if (FeatureStore.proxyMode(this) &&
-                CoreState.engine != CoreEngine.MASQUE) return
+            // Traffic moving again clears any fail/checking state.
+            if (snap.downTotal >= MIN_DOWNLOAD_BYTES &&
+                now - lastDownloadChangeAt < RecoveryPolicy.V2RAY_STALL_MS
+            ) {
+                if (healthFailReason.isNotEmpty() || healthChecking) {
+                    clearHealthState(); refresh()
+                }
+                return
+            }
+            val stalled = RecoveryPolicy.v2rayDownloadStalled(
+                sessionAgeMs = sessionAge,
+                downTotal = snap.downTotal,
+                msSinceDownloadChange = now - lastDownloadChangeAt
+            )
+            if (!stalled) return
             if (recoveryPingInFlightKey == downloadSessionKey) return
             if (recoveryPingOkKey == downloadSessionKey &&
                 now < recoveryPingOkUntil) return
-            val stalled = RecoveryPolicy.v2rayDownloadStalled(
-                sessionAgeMs = sessionAge,
-                downTotal = TrafficMonitor.snapshot.downTotal,
-                msSinceDownloadChange = now - lastDownloadChangeAt
-            )
-            if (stalled) startRecoveryPing(live)
+            // Retry countdown running: wait, UI shows it.
+            if (healthFailReason.isNotEmpty() && now < healthRetryAt) return
+            if (!hasUnderlyingInternet()) {
+                // No internet: never switch config, wait + retry.
+                healthChecking = true
+                healthFailReason = "no_internet"
+                healthRetryAt = now + RecoveryPolicy.RETRY_COUNTDOWN_MS
+                refresh()
+                return
+            }
+            // Yellow Checking first; ping verdict decides.
+            healthChecking = true
+            healthFailReason = ""
+            refresh()
+            startRecoveryPing(live)
             return
         }
-        // WireGuard / MASQUE re-scan recovery.
-        if (!FeatureStore.autoScan(this)) return
-        if (!isScannerProfile(live)) return
-        if (FeatureStore.proxyMode(this) &&
-            CoreState.engine != CoreEngine.MASQUE) return
-        val idle = RecoveryPolicy.wgMasqueTrafficIdle(
+        // WireGuard / MASQUE re-scan recovery (v3.0.5 rules):
+        // only AUTO-SCAN on, both cards zero/unmoved, 10 s at
+        // connect / 20 s mid-session.
+        val hadRealTraffic = snap.downTotal + snap.upTotal >=
+            MIN_DOWNLOAD_BYTES
+        // v3.0.7: a network/operator change under the live
+        // tunnel also makes a rescan due after a 10 s grace
+        // with no meaningful traffic (field report: red
+        // Connection failed forever after switching network).
+        val networkDue = networkChangeAt > 0L &&
+            networkChangeSessionKey == downloadSessionKey &&
+            RecoveryPolicy.networkChangeRescanDue(
+                msSinceNetworkChange = now - networkChangeAt,
+                msSinceTrafficChange = now - lastTrafficChangeAt
+            )
+        val due = networkDue || RecoveryPolicy.wgMasqueRescanDue(
             sessionAgeMs = sessionAge,
-            msSinceTrafficChange = now - lastTrafficChangeAt
+            msSinceTrafficChange = now - lastTrafficChangeAt,
+            hadRealTraffic = hadRealTraffic
         )
-        if (!idle) return
+        if (!due) {
+            if (healthFailReason.isNotEmpty() || healthChecking) {
+                clearHealthState(); refresh()
+            }
+            return
+        }
+        if (!FeatureStore.autoScan(this)) {
+            // AUTO-SCAN off: honest failed state + retry button
+            // (manual retry reconnects / scans on demand).
+            if (healthFailReason != "config") {
+                healthChecking = false
+                healthFailReason = "config"
+                healthRetryAt = now + RecoveryPolicy.RETRY_COUNTDOWN_MS
+                refresh()
+            }
+            return
+        }
+        if (!networkDue &&
+            healthFailReason.isNotEmpty() && now < healthRetryAt) return
+        if (!hasUnderlyingInternet()) {
+            healthChecking = true
+            healthFailReason = "no_internet"
+            healthRetryAt = now + RecoveryPolicy.RETRY_COUNTDOWN_MS
+            refresh()
+            return
+        }
+        if (!isScannerProfile(live)) {
+            // Generic WireGuard has no scan ranges: failed
+            // state with manual retry (reconnect), no fake scan.
+            healthChecking = false
+            healthFailReason = "config"
+            healthRetryAt = now + RecoveryPolicy.RETRY_COUNTDOWN_MS
+            refresh()
+            return
+        }
         val previous = recoveryScanAts[live.id].orEmpty()
-        if (!RecoveryPolicy.recoveryScanAllowed(previous, now)) return
+        // A real network change bypasses the anti-loop cap:
+        // the endpoint that worked on the old network may be
+        // unreachable on the new one (still recorded below).
+        if (!networkDue &&
+            !RecoveryPolicy.recoveryScanAllowed(previous, now)) {
+            // Anti-loop cap: show countdown to the allowed
+            // retry instead of silently doing nothing (v3.0.5
+            // fix for "AUTO-SCAN sometimes does not run").
+            healthChecking = false
+            healthFailReason = "config"
+            healthRetryAt = RecoveryPolicy.recoveryScanRetryAt(previous, now)
+            refresh()
+            return
+        }
         recoveryScanAts[live.id] =
             (previous + now).takeLast(RecoveryPolicy.MAX_RECOVERY_SCANS)
                 .toMutableList()
+        networkChangeAt = 0L
+        clearHealthState()
         beginRecoveryAutoScan(live)
     }
 
+    /** Manual Retry button (v3.0.5): act now, skip countdown. */
+    private fun onHealthRetry() {
+        if (!connected) return
+        val live = liveProfile() ?: return
+        val isV2ray = live.badge !in WG_BADGES &&
+            live.badge != MasqueProfile.BADGE
+        clearHealthState()
+        healthRetryAt = 0L
+        if (isV2ray) {
+            healthChecking = true
+            refresh()
+            startRecoveryPing(live)
+            return
+        }
+        if (isScannerProfile(live) &&
+            autoScanPhase == AutoScanPhase.IDLE
+        ) {
+            val now = System.currentTimeMillis()
+            val previous = recoveryScanAts[live.id].orEmpty()
+            recoveryScanAts[live.id] =
+                (previous + now).takeLast(RecoveryPolicy.MAX_RECOVERY_SCANS)
+                    .toMutableList()
+            beginRecoveryAutoScan(live)
+        } else {
+            // Generic WG / AUTO-SCAN off: reconnect same profile.
+            refresh()
+            toggleConnect()
+            handler.postDelayed({ if (!connected) toggleConnect() }, 1_500L)
+        }
+    }
+
     /** Ping the live V2Ray config; switch only when it fails. */
-    private fun startRecoveryPing(live: Profile) {
+    private fun startRecoveryPing(live: Profile, confirmed: Boolean = false) {
         val key = downloadSessionKey
         val pingKey = LivePingGate.sessionKey(
             CoreState.profileId, CoreState.startedAtMillis
         )
+        val downAtStart = TrafficMonitor.snapshot.downTotal
         recoveryPingInFlightKey = key
         fun done(measured: Int?) {
             if (recoveryPingInFlightKey == key) recoveryPingInFlightKey = ""
-            // Session changed / measurement skipped: no verdict,
-            // never switch on missing evidence.
             if (measured == null || !connected ||
                 LivePingGate.sessionKey(
                     CoreState.profileId, CoreState.startedAtMillis
                 ) != pingKey
             ) return
-            storePingResult(live.id, if (measured >= 0) measured else -2)
-            if (measured >= 0) {
+            // Download moved during the ping: config is alive,
+            // never switch a working config (v3.0.5).
+            val moved = TrafficMonitor.snapshot.downTotal - downAtStart >=
+                MIN_DOWNLOAD_BYTES
+            if (measured >= 0 || moved) {
+                storePingResult(live.id, if (measured >= 0) measured else live.lastPingMs)
                 recoveryPingOkKey = key
                 recoveryPingOkUntil =
                     System.currentTimeMillis() + RecoveryPolicy.PING_OK_GRACE_MS
+                clearHealthState()
                 refresh()
                 return
             }
+            if (!confirmed) {
+                // One failed ping is not a verdict: confirm once
+                // more before any switch (v3.0.5 anti-spurious).
+                handler.postDelayed({
+                    if (connected && healthSessionKey == key) {
+                        startRecoveryPing(live, confirmed = true)
+                    }
+                }, 1_500L)
+                return
+            }
+            storePingResult(live.id, -2)
             val now = System.currentTimeMillis()
+            if (!hasUnderlyingInternet()) {
+                healthChecking = true
+                healthFailReason = "no_internet"
+                healthRetryAt = now + RecoveryPolicy.RETRY_COUNTDOWN_MS
+                refresh()
+                return
+            }
+            healthChecking = false
+            healthFailReason = "config"
+            healthRetryAt = now + RecoveryPolicy.RETRY_COUNTDOWN_MS
+            refresh()
+            if (!FeatureStore.smartConnect(this)) return
             if (now - recoverySwitchAt < RecoveryPolicy.SWITCH_COOLDOWN_MS) return
             recoverySwitchAt = now
             // Exclude the current config: Smart Connect picks
@@ -621,61 +871,79 @@ class MainActivity : Activity() {
             smartSwitchFromNotification(excludeCurrent = true)
         }
         if (CoreState.engine == CoreEngine.SINGBOX) {
-            // HY2/TUIC: measure through the live sing-box core.
             measureLiveSingbox(live, pingKey) { done(it) }
             return
         }
         val socksPort = CoreState.socksPort
         if (socksPort <= 0) {
             recoveryPingInFlightKey = ""
+            healthChecking = false
+            healthFailReason = "config"
+            healthRetryAt = System.currentTimeMillis() +
+                RecoveryPolicy.RETRY_COUNTDOWN_MS
+            refresh()
             return
         }
         Thread {
-            var ms = LivePing.measure(socksPort)
-            if (ms < 0) {
-                Thread.sleep(1_500)
-                if (connected && LivePingGate.sessionKey(
-                        CoreState.profileId, CoreState.startedAtMillis
-                    ) == pingKey
-                ) {
-                    ms = LivePing.measure(socksPort)
-                }
-            }
-            val measured = ms
-            handler.post { done(measured) }
+            val ms = LivePing.measure(socksPort)
+            handler.post { done(ms) }
         }.start()
     }
 
     /**
      * Stop the dead WARP/MASQUE tunnel and re-run the existing
-     * auto-scan flow (endpoint scan, then SNI scan for MASQUE,
-     * then reconnect with the best hit). Reuses the
-     * STOPPING_FOR_SCAN transition the direct-failure path uses.
+     * auto-scan flow. v3.0.5: wait for the stop with retries
+     * (up to ~20 s, re-sending STOP once) instead of giving
+     * up after a single 4 s check — that silent give-up was
+     * "AUTO-SCAN sometimes does not run".
      */
     private fun beginRecoveryAutoScan(sel: Profile) {
+        recoveryScanning = true
+        autoScanStage = AutoScanStage.ENDPOINT
+        scanFailed = false
         autoScanPhase = AutoScanPhase.STOPPING_FOR_SCAN
         autoScanProfileId = sel.id
         toast(S.autoScanDirectFailedNote)
-        if (sel.badge == "MASQUE") {
-            startService(
-                Intent(this, MasqueVpnService::class.java)
-                    .setAction(MasqueVpnService.ACTION_STOP)
-            )
-        } else {
-            startService(
-                Intent(this, Cyber6VpnService::class.java)
-                    .setAction(Cyber6VpnService.ACTION_STOP)
-            )
+        fun sendStop() {
+            if (sel.badge == "MASQUE") {
+                startService(
+                    Intent(this, MasqueVpnService::class.java)
+                        .setAction(MasqueVpnService.ACTION_STOP)
+                )
+            } else {
+                startService(
+                    Intent(this, Cyber6VpnService::class.java)
+                        .setAction(Cyber6VpnService.ACTION_STOP)
+                )
+            }
         }
-        handler.postDelayed({
+        sendStop()
+        var waitedMs = 0L
+        fun poll() {
             if (autoScanPhase != AutoScanPhase.STOPPING_FOR_SCAN ||
-                autoScanProfileId != sel.id ||
-                CoreState.status == CoreState.Status.STARTED
-            ) return@postDelayed
-            val profile = profiles.firstOrNull { it.id == sel.id }
-            if (profile == null) endAutoScanFlow()
-            else beginAutoScanFlow(profile)
-        }, 4_000L)
+                autoScanProfileId != sel.id
+            ) return
+            if (CoreState.status != CoreState.Status.STARTED) {
+                val profile = profiles.firstOrNull { it.id == sel.id }
+                if (profile == null) endAutoScanFlow()
+                else beginAutoScanFlow(profile)
+                return
+            }
+            waitedMs += 1_000L
+            if (waitedMs == 10_000L) sendStop()
+            if (waitedMs >= 20_000L) {
+                recoveryScanning = false
+                scanFailed = true
+                endAutoScanFlow()
+                healthFailReason = "config"
+                healthRetryAt = System.currentTimeMillis() +
+                    RecoveryPolicy.RETRY_COUNTDOWN_MS
+                refresh()
+                return
+            }
+            handler.postDelayed({ poll() }, 1_000L)
+        }
+        handler.postDelayed({ poll() }, 1_000L)
         refresh()
     }
 
@@ -729,6 +997,7 @@ class MainActivity : Activity() {
             )
             val healthy = downloadHealthy()
             checkRecoveryWatchdog()
+            if (healthChecking || healthFailReason.isNotEmpty()) refresh()
             handler.postDelayed(this, 1000)
             if (healthy != lastDownloadHealthy) {
                 lastDownloadHealthy = healthy
@@ -747,6 +1016,16 @@ class MainActivity : Activity() {
             FeatureStore.setShareLan(this, false)
             runCatching {
                 stopService(Intent(this, ShareProxyService::class.java))
+            }
+            // v3.0.7: cold start with no engine running and
+            // not Paused — any Cyber6 notification still up
+            // is stale (Xiaomi close-all leftover); cancel it.
+            if (!ExternalState.paused(this) &&
+                !ExternalState.engineServiceRunning(this)
+            ) {
+                VpnNotification.cancelAllStale(this)
+                TaskDiag.log(this,
+                    "cold start: cancelled stale notifications")
             }
         }
         instanceRef = java.lang.ref.WeakReference(this)
@@ -786,6 +1065,13 @@ class MainActivity : Activity() {
         // v1.0: an Xray tunnel may already be up (its service lives
         // in its own process and outlives this activity) — mirror
         // its last reported state before the first refresh.
+        // v3.0.5: clear a stale VPN notification left by MIUI
+        // after close-all when no tunnel is actually up and
+        // the session is not Paused (Pause keeps its own).
+        if (CoreState.status != CoreState.Status.STARTED &&
+            CoreState.status != CoreState.Status.STARTING &&
+            !ExternalState.paused(this)
+        ) VpnNotification.cancel(this)
         reconcileXrayState()
         // v1.1: same for a MASQUE tunnel.
         reconcileMasqueState()
@@ -859,6 +1145,17 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        // v3.0.6: closing the app while disconnected must not
+        // leave the VPN notification behind on MIUI. A live
+        // tunnel or Pause keeps its notification; nothing is
+        // disconnected here.
+        if (CoreState.status != CoreState.Status.STARTED &&
+            CoreState.status != CoreState.Status.STARTING &&
+            !ExternalState.paused(this)
+        ) {
+            VpnNotification.cancel(this)
+            VpnNotification.scheduleCleanup(this)
+        }
         if (isFinishing) {
             FeatureStore.setShareHttp(this, false)
             FeatureStore.setShareLan(this, false)
@@ -1519,6 +1816,16 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         hero.addView(statusSub)
+        retryBtn = TextView(this).apply {
+            textSize = 13f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Ui.STATE_YELLOW)
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(6), dp(18), dp(6))
+            visibility = View.GONE
+            setOnClickListener { onHealthRetry() }
+        }
+        hero.addView(retryBtn)
 
         // v0.9.11: the breathing room lives HERE — between the top
         // block (title / connect button / status lines) and the
@@ -1742,8 +2049,11 @@ class MainActivity : Activity() {
         // locationText) — in both the connected (exit) and
         // disconnected (direct) states.
         values[0].maxLines = 2
-        values[1].maxLines = 2
-        values[2].maxLines = 2
+        values[1].maxLines = 3
+        // v3.0.6: COUNTRY column is country / IP / clean-IP
+        // score — three lines; maxLines=2 clipped the score
+        // (the "score never shows" field report).
+        values[2].maxLines = 3
         infoIcons = icons; infoLabels = labels; infoValues = values
         infoDividers = dividers
         infoCols = cols
@@ -3006,6 +3316,20 @@ class MainActivity : Activity() {
         }
     }
 
+    /** v3.0.8: pin/unpin a config card; persisted + backup. */
+    private fun togglePin(profile: Profile) {
+        val idx = profiles.indexOfFirst { it.id == profile.id }
+        if (idx < 0) return
+        profiles[idx] = profiles[idx].copy(pinned = !profiles[idx].pinned)
+        ProfileStore.save(this, profiles)
+        runCatching {
+            window.decorView.performHapticFeedback(
+                HapticFeedbackConstants.CONTEXT_CLICK
+            )
+        }
+        refresh()
+    }
+
     private fun applyFilter(page: Page) {
         // Group filter first (V2Ray page only; the WireGuard page has
         // no groups and groupFilter stays GROUP_ALL there).
@@ -3059,15 +3383,29 @@ class MainActivity : Activity() {
         // v0.8: reset the entrance-animation cursor only when the
         // visible data actually changed (query/group/items/order) — a
         // plain refresh (ping result, timer) must not replay animations.
+        // v3.0.9: the key is ORDER-insensitive (sorted ids). A
+        // selection or pin/unpin only reorders the same set —
+        // keying on order reset the entrance animation and the
+        // whole list faded out/in for ~1 s on every tap (field
+        // report). Only a genuinely different list (query /
+        // group / sort / membership) replays the stagger.
         val key = q + "|" + page.groupFilter + "|" + mode + "|" +
-            pinned.joinToString(",") { it.id.toString() }
+            pinned.map { it.id }.sorted().joinToString(",")
         if (key != page.animKey) {
             page.animKey = key
             page.adapter.lastAnimatedPos = -1
         }
+        // v3.0.9: preserve scroll across the rebind — selection
+        // and pin reorder rows, the viewport must not jump.
+        val sameCount = page.adapter.items.size == pinned.size
+        val firstVisible = page.list.firstVisiblePosition
+        val firstTop = page.list.getChildAt(0)?.top
         page.adapter.items = pinned
         page.adapter.selectionId = pageSelectionId
         page.adapter.notifyDataSetChanged()
+        if (sameCount && pinned.isNotEmpty() && firstTop != null) {
+            page.list.setSelectionFromTop(firstVisible, firstTop)
+        }
         // The count pill reflects the active group filter.
         page.countText.text = grouped.size.toString()
         if (filtered.isEmpty()) {
@@ -3133,6 +3471,21 @@ class MainActivity : Activity() {
         applyDrawerSection()
     }
 
+    // v3.0.9: recycled profile-row views (see ProfileAdapter).
+    private class RowHolder(
+        val wrap: FrameLayout,
+        val card: LinearLayout,
+        val icon: TextView,
+        val name: TextView,
+        val detail: TextView,
+        val metaDot: TextView,
+        val metaText: TextView,
+        val detailsBtn: Button,
+        val pingBtn: Button,
+        val selectedLabel: TextView,
+        val pinBtn: PinIconView
+    )
+
     inner class ProfileAdapter : BaseAdapter() {
         var items: List<Profile> = emptyList()
         /** v0.8: highest position that already played its entrance animation. */
@@ -3142,63 +3495,155 @@ class MainActivity : Activity() {
         override fun getCount() = items.size
         override fun getItem(pos: Int) = items[pos]
         override fun getItemId(pos: Int) = items[pos].id
-        override fun getView(pos: Int, convertView: View?, parent: ViewGroup?): View {
-            val p = items[pos]
-            val isSel = p.id == selectionId
-            val tint = Ui.tintFor(p.badge)
-            val wrap = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
+        override fun hasStableIds() = true
+
+        // v3.0.9: rows are RECYCLED. getView used to ignore
+        // convertView and build a fresh view tree on every
+        // notifyDataSetChanged; combined with the entrance
+        // stagger replaying on reorder, selecting a config made
+        // the whole list vanish for ~1 s (field report). Now a
+        // rebind only rewrites the fields of the existing row
+        // views — no flash, scroll untouched.
+        private fun createRow(): RowHolder {
+            val wrap = FrameLayout(this@MainActivity).apply {
                 setPadding(dp(10), dp(5), dp(10), dp(5))
             }
             val card = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(12), dp(12), dp(12), dp(12))
-                background = Ui.cardBgState(this@MainActivity, isSel)
+                setPadding(dp(12), dp(10), dp(12), dp(10))
             }
             // v1.3.4: list cards get the light theme's soft
             // shadow too (same treatment as the hero cards).
             Ui.applyCardShadow(this@MainActivity, card, 2)
-            // protocol icon block
             val icon = TextView(this@MainActivity).apply {
-                text = Ui.glyphFor(p.badge)
                 textSize = 13f
                 setTypeface(typeface, Typeface.BOLD)
-                setTextColor(tint)
                 gravity = Gravity.CENTER
-                background = Ui.iconBg(this@MainActivity, p.badge)
             }
             card.addView(icon, LinearLayout.LayoutParams(dp(46), dp(46)))
-            // texts
             val texts = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(12), 0, dp(8), 0)
             }
-            texts.addView(TextView(this@MainActivity).apply {
-                text = p.name
+            val name = TextView(this@MainActivity).apply {
                 textSize = 15f
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(Ui.TEXT)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-            })
-            texts.addView(TextView(this@MainActivity).apply {
-                text = p.detail.ifBlank { "—" }
+            }
+            texts.addView(name)
+            val detail = TextView(this@MainActivity).apply {
                 textSize = 12.5f
                 typeface = Typeface.MONOSPACE
                 setTextColor(Ui.TEXT_SECONDARY)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(0, dp(2), 0, 0)
+            }
+            texts.addView(detail)
+            val meta = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(5), 0, 0)
+            }
+            val metaDot = TextView(this@MainActivity).apply {
+                text = "●"
+                textSize = 9f
+            }
+            meta.addView(metaDot)
+            val metaText = TextView(this@MainActivity).apply {
+                textSize = 11.5f
+                Ui.tabular(this) // v1.3.4: the ping figure
+            }
+            meta.addView(metaText)
+            texts.addView(meta)
+            card.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+            // Right column: Details, Ping (V2Ray only) and the
+            // "✓ Selected" marker. v3.0.9: an in-flow spacer
+            // reserves the pin corner — the old topMargin on this
+            // column let the Selected label overflow the card's
+            // bottom edge (field screenshot); a spacer is measured
+            // into the card height, so nothing is ever clipped.
+            // Spacer 26 + card top padding 10 = Details starts
+            // 36 dp below the card top, exactly where the pin
+            // touch target (36 dp tall) ends: no overlap, and
+            // Details/Ping keep their place.
+            val rightCol = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            rightCol.addView(
+                View(this@MainActivity),
+                LinearLayout.LayoutParams(dp(1), dp(26))
+            )
+            val detailsBtn = Button(this@MainActivity).apply {
+                textSize = 11f
+                Ui.styleOutline(this, this@MainActivity)
+                setPadding(dp(10), 0, dp(10), 0)
+                isFocusable = false
+                isFocusableInTouchMode = false
+            }
+            rightCol.addView(detailsBtn, LinearLayout.LayoutParams(-2, dp(34)))
+            val pingBtn = Button(this@MainActivity).apply {
+                textSize = 11f
+                Ui.styleOutline(this, this@MainActivity)
+                setPadding(dp(10), 0, dp(10), 0)
+                isFocusable = false
+                isFocusableInTouchMode = false
+            }
+            rightCol.addView(pingBtn, LinearLayout.LayoutParams(-2, dp(30)).apply {
+                topMargin = dp(6)
             })
-            // meta row: latency dot + type + REAL ping state (v0.6 —
-            // measured through the core by PingTester; persisted on
-            // the profile, so it survives restarts). A failed test is
-            // the "-1" case: its value renders RED (user spec, v0.8).
-            // v0.9.4: WireGuard-family cards show NO ping state at all
-            // (that family has no ping test) — just the badge.
-            // v1.1: MASQUE cards are ping-less like WG cards (their
-            // delay test is the scanner's handshake probe).
+            val selectedLabel = TextView(this@MainActivity).apply {
+                textSize = 10.5f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Ui.NEON)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(6), 0, 0)
+            }
+            rightCol.addView(selectedLabel)
+            card.addView(rightCol, LinearLayout.LayoutParams(-2, -2))
+            wrap.addView(card, FrameLayout.LayoutParams(-1, -2))
+            // v3.0.8/9: small pushpin, top-right corner of the
+            // card. Drawn pin ~19 dp; touch target 44x36 dp,
+            // clear of Details below it.
+            val pinBtn = PinIconView(this@MainActivity)
+            wrap.addView(pinBtn, FrameLayout.LayoutParams(dp(44), dp(36)).apply {
+                gravity = Gravity.TOP or Gravity.END
+                marginEnd = dp(6)
+            })
+            return RowHolder(
+                wrap, card, icon, name, detail, metaDot, metaText,
+                detailsBtn, pingBtn, selectedLabel, pinBtn
+            )
+        }
+
+        override fun getView(pos: Int, convertView: View?, parent: ViewGroup?): View {
+            val p = items[pos]
+            val isSel = p.id == selectionId
+            val tint = Ui.tintFor(p.badge)
+            val holder = (convertView?.tag as? RowHolder) ?: createRow().also {
+                it.wrap.tag = it
+            }
+            val wrap = holder.wrap
+            // A recycled row must never carry a previous row's
+            // entrance animation state.
+            wrap.animate().cancel()
+            wrap.alpha = 1f
+            wrap.translationY = 0f
+            // v3.0.8: pinned card border glows stronger.
+            holder.card.background = Ui.cardBgState(
+                this@MainActivity, isSel, pinned = p.pinned
+            )
+            holder.icon.text = Ui.glyphFor(p.badge)
+            holder.icon.setTextColor(tint)
+            holder.icon.background = Ui.iconBg(this@MainActivity, p.badge)
+            holder.name.text = p.name
+            holder.detail.text = p.detail.ifBlank { "—" }
+            // Meta row: latency dot + type + REAL ping state.
+            // WireGuard/MASQUE cards show no ping state (v0.9.4).
             val isWgCard = p.badge in WG_BADGES || p.badge == MasqueProfile.BADGE
             val testing = p.id in pingTestingIds
             val (dotColor, pingText) = when {
@@ -3208,89 +3653,42 @@ class MainActivity : Activity() {
                 p.lastPingMs == -2 -> Ui.PING_BAD to S.testFailed
                 else -> Ui.IDLE_DOT to S.notTested
             }
-            val meta = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(5), 0, 0)
+            holder.metaDot.setTextColor(dotColor)
+            holder.metaText.text =
+                if (pingText != null) "  ${p.badge} · $pingText" else "  ${p.badge}"
+            holder.metaText.setTextColor(
+                if (pingText != null && p.lastPingMs >= 0 && !testing) dotColor
+                else Ui.TEXT_MUTED
+            )
+            holder.detailsBtn.text = S.details + " ›"
+            holder.detailsBtn.setOnClickListener {
+                cancelManualPingTest()
+                startActivity(Intent(this@MainActivity, ProfileDetailActivity::class.java)
+                    .putExtra(ProfileDetailActivity.EXTRA_ID, p.id))
             }
-            meta.addView(TextView(this@MainActivity).apply {
-                text = "●"
-                textSize = 9f
-                setTextColor(dotColor)
-            })
-            meta.addView(TextView(this@MainActivity).apply {
-                text = if (pingText != null) "  ${p.badge} · $pingText" else "  ${p.badge}"
-                textSize = 11.5f
-                setTextColor(if (pingText != null && p.lastPingMs >= 0 && !testing) dotColor else Ui.TEXT_MUTED)
-                Ui.tabular(this) // v1.3.4: the ping figure
-            })
-            texts.addView(meta)
-            card.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
-            // Right column: a separate "Details" affordance (opens the
-            // detail page WITHOUT changing selection) and, when this
-            // profile is the active one, the "✓ Selected" marker.
-            val rightCol = LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.VERTICAL
-                gravity = Gravity.CENTER_HORIZONTAL
-            }
-            val detailsBtn = Button(this@MainActivity).apply {
-                text = S.details + " ›"
-                textSize = 11f
-                Ui.styleOutline(this, this@MainActivity)
-                setPadding(dp(10), 0, dp(10), 0)
-                isFocusable = false
-                isFocusableInTouchMode = false
-                setOnClickListener {
-                    cancelManualPingTest()
-                    startActivity(Intent(this@MainActivity, ProfileDetailActivity::class.java)
-                        .putExtra(ProfileDetailActivity.EXTRA_ID, p.id))
-                }
-            }
-            rightCol.addView(detailsBtn, LinearLayout.LayoutParams(-2, dp(34)))
-            // v0.6: per-card real ping (same right column, under
-            // Details). Disabled while this profile is being measured.
-            // v0.9.4: V2Ray cards ONLY — WireGuard-family cards have
-            // no Ping button (no ping test for that family).
-            if (!isWgCard) {
-                val pingBtn = Button(this@MainActivity).apply {
-                    text = if (testing) "…" else S.pingBtn
-                    textSize = 11f
-                    Ui.styleOutline(this, this@MainActivity)
-                    setPadding(dp(10), 0, dp(10), 0)
-                    isFocusable = false
-                    isFocusableInTouchMode = false
-                    isEnabled = !testing && !PingTester.isRunning
-                    setOnClickListener { runPingTest(listOf(p)) }
-                }
-                rightCol.addView(pingBtn, LinearLayout.LayoutParams(-2, dp(30)).apply {
-                    topMargin = dp(6)
-                })
-            }
-            if (isSel) {
-                rightCol.addView(TextView(this@MainActivity).apply {
-                    text = S.selectedMark
-                    textSize = 10.5f
-                    setTypeface(typeface, Typeface.BOLD)
-                    setTextColor(Ui.NEON)
-                    gravity = Gravity.CENTER
-                    setPadding(0, dp(6), 0, 0)
-                })
-            }
-            card.addView(rightCol)
-            // Card tap = SELECT (both pages, v0.4.3 — previously a
-            // WireGuard tap only opened the detail page, so a WG
-            // profile could never be selected from the list).
-            // Long-press = delete (unchanged behaviour).
+            // Per-card real ping — V2Ray cards only (v0.9.4).
+            holder.pingBtn.visibility = if (isWgCard) View.GONE else View.VISIBLE
+            holder.pingBtn.text = if (testing) "…" else S.pingBtn
+            holder.pingBtn.isEnabled = !testing && !PingTester.isRunning
+            holder.pingBtn.setOnClickListener { runPingTest(listOf(p)) }
+            holder.selectedLabel.text = S.selectedMark
+            holder.selectedLabel.visibility = if (isSel) View.VISIBLE else View.GONE
+            // Card tap = SELECT; long-press = delete.
             val tapSelect = View.OnClickListener { selectWithReplacePrompt(p) }
-            card.setOnClickListener(tapSelect)
+            holder.card.setOnClickListener(tapSelect)
             wrap.setOnClickListener(tapSelect)
             val longDelete = View.OnLongClickListener { confirmDelete(p); true }
-            card.setOnLongClickListener(longDelete)
+            holder.card.setOnLongClickListener(longDelete)
             wrap.setOnLongClickListener(longDelete)
-            wrap.addView(card)
+            // Tap pin toggles pin; pinned configs sort right
+            // after the selected one.
+            holder.pinBtn.pinned = p.pinned
+            holder.pinBtn.contentDescription =
+                if (p.pinned) S.unpinConfig else S.pinConfig
+            holder.pinBtn.setOnClickListener { togglePin(p) }
             // v0.8: cheap entrance stagger for freshly-shown rows
-            // (first screenful only; reset by applyFilter on real
-            // data changes — see Page.animKey).
+            // (first screenful only; reset by applyFilter only on
+            // a genuinely different list — see Page.animKey).
             if (pos > lastAnimatedPos && pos < 14) {
                 lastAnimatedPos = pos
                 wrap.alpha = 0f
@@ -3318,12 +3716,42 @@ class MainActivity : Activity() {
      * while download moves (user rule 2026-12-09 — no ping);
      * red on a genuine connection failure.
      */
+    /** v3.0.7: a scan is running (connect-time or recovery). */
+    private fun scanningNow(): Boolean =
+        // v3.0.9: orange only while actually scanning
+        // (endpoint/SNI). Post-scan validation reads Connecting
+        // (blue) until real traffic proves Connected — never a
+        // second Scanning/Endpoint label after the SNI scan.
+        autoScanStage == AutoScanStage.ENDPOINT ||
+            autoScanStage == AutoScanStage.SNI
+
     private fun heroAccent(): Int = when {
+        // v3.0.6/7: orange while any WG/MASQUE scan runs
+        // (connect-time endpoint/SNI scan or recovery rescan);
+        // red when a recovery scan found nothing.
+        scanningNow() -> Ui.STATE_ORANGE
+        // v3.0.9: dialling/validating after the scans = blue
+        // Connecting (not red from the download rule, not
+        // orange Scanning).
+        autoScanStage == AutoScanStage.CONNECTING -> Ui.NEON
+        // v3.0.8: red as soon as the scan verdict is failed,
+        // even while the dead tunnel is still stopping.
+        scanFailed -> Ui.STATE_RED
         CoreState.status == CoreState.Status.ERROR -> Ui.STATE_RED
+        connected && healthSessionKey == downloadSessionKey &&
+            (healthChecking || healthFailReason == "no_internet") ->
+            Ui.STATE_YELLOW
         connected && !downloadHealthy() -> Ui.STATE_RED
         connected -> Ui.STATE_GREEN
         else -> Ui.NEON
     }
+
+    /** v3.0.6: Checking/Scanning/Failed colours snap, never animate. */
+    private fun heroAccentSnaps(): Boolean =
+        scanningNow() || scanFailed ||
+            autoScanStage == AutoScanStage.CONNECTING ||
+            (connected && (healthChecking ||
+                healthFailReason.isNotEmpty()))
 
     /**
      * v0.9.11: paint the stat/info card chrome from the current
@@ -3363,11 +3791,21 @@ class MainActivity : Activity() {
      * cards stay neutral, as before.
      */
     private fun retargetCardChrome(accent: Int) {
-        val target = if (connected) accent else Ui.NEON
-        val borderTo = if (connected) target else Ui.CARD_BORDER
-        val statTo = if (connected) target else Ui.TEXT_SECONDARY
-        val infoTo = if (connected) target else Ui.TEXT_MUTED
+        val coloured = connected || scanningNow() || scanFailed
+        val target = if (coloured) accent else Ui.NEON
+        val borderTo = if (coloured) target else Ui.CARD_BORDER
+        val statTo = if (coloured) target else Ui.TEXT_SECONDARY
+        val infoTo = if (coloured) target else Ui.TEXT_MUTED
         cardAnimator?.cancel()
+        if (heroAccentSnaps()) {
+            // v3.0.6: Checking yellow / Scanning orange / Failed
+            // red apply to the cards immediately (field report:
+            // ring yellow while cards stayed green).
+            cardAccent = target; cardBorder = borderTo
+            statLabelColor = statTo; infoLabelColor = infoTo
+            applyCardChrome()
+            return
+        }
         if (cardAccent == target && cardBorder == borderTo) {
             applyCardChrome()
             return
@@ -3404,6 +3842,13 @@ class MainActivity : Activity() {
     private fun animateStatusTitle(target: Int) {
         statusTitle.setShadowLayer(14f, 0f, 0f, target)
         statusAnimator?.cancel()
+        if (heroAccentSnaps()) {
+            // v3.0.6: Checking text itself is yellow, Scanning
+            // orange — snap, do not animate through green.
+            statusTitleColor = target
+            statusTitle.setTextColor(target)
+            return
+        }
         if (statusTitleColor == target) {
             statusTitle.setTextColor(target)
             return
@@ -3480,16 +3925,32 @@ class MainActivity : Activity() {
         animateStatusTitle(accent)
         statusTitle.text = when (CoreState.status) {
             CoreState.Status.STARTING -> S.statusConnecting
-            CoreState.Status.STARTED ->
-                if (downloadHealthy()) S.statusConnected
-                else S.statusFailed
+            CoreState.Status.STARTED -> when {
+                healthChecking || healthFailReason == "no_internet" ->
+                    S.statusChecking
+                downloadHealthy() -> S.statusConnected
+                else -> S.statusFailed
+            }
             CoreState.Status.STOPPING -> S.statusDisconnecting
             CoreState.Status.ERROR -> S.statusFailed
             CoreState.Status.STOPPED -> S.statusDisconnected
         }
+        val retrySec = ((healthRetryAt - System.currentTimeMillis() + 999) / 1000)
+            .toInt().coerceAtLeast(0)
         statusSub.text = when (CoreState.status) {
             CoreState.Status.STARTING -> CoreState.profileName
-            CoreState.Status.STARTED -> sessionLine()
+            CoreState.Status.STARTED -> when {
+                healthFailReason == "no_internet" ->
+                    S.failNoInternet + " · " + S.retryIn(retrySec)
+                healthChecking -> S.statusChecking
+                healthFailReason == "config" ->
+                    S.failConfigDead + " · " + S.retryIn(retrySec)
+                // v3.0.7: red Connection failed must never carry
+                // the "Your connection is secure" subtitle
+                // (field screenshot 2026-12-14).
+                !downloadHealthy() -> S.failConfigDead
+                else -> sessionLine()
+            }
             CoreState.Status.STOPPING -> ""
             CoreState.Status.ERROR -> CoreState.lastError ?: ""
             CoreState.Status.STOPPED ->
@@ -3499,11 +3960,46 @@ class MainActivity : Activity() {
         // state is still STOPPED, but the hero must say what is
         // actually happening — scanning, with the button in its
         // connecting mode (a tap cancels the flow).
-        if (autoScanPhase == AutoScanPhase.SCANNING) {
+        if (autoScanStage == AutoScanStage.ENDPOINT ||
+            autoScanStage == AutoScanStage.SNI
+        ) {
+            // v3.0.7 (user rule): while scanning during a
+            // connect, the button reads SCANNING in orange
+            // (heroAccent/cards follow); when the scan ends
+            // the normal blue CONNECTING returns via refresh.
+            connectBtn.label = S.scanningWord
+            // v3.0.8 (user rule): subtitle under the button says
+            // WHAT is being scanned — WireGuard: Scanning
+            // Endpoints; MASQUE: Scanning Endpoint or
+            // Scanning SNI, by scan type.
+            val scanProfile = profiles.firstOrNull { it.id == autoScanProfileId }
+            // v3.0.9: label from the explicit stage only —
+            // Endpoint first, then SNI, never back again.
+            val scanLabel = when {
+                autoScanStage == AutoScanStage.SNI -> S.scanningSniLabel
+                scanProfile?.badge == "MASQUE" -> S.scanningEndpointLabel
+                else -> S.scanningEndpointsLabel
+            }
+            connectBtn.contentDescription = scanLabel
+            statusTitle.text = S.statusScanning
+            statusSub.text = scanLabel
+        }
+        // v3.0.9: after both scans the hero reads Connecting
+        // (blue) while dialling and while real traffic is
+        // validated; Connected only on proof.
+        if (autoScanStage == AutoScanStage.CONNECTING) {
             connectBtn.label = S.connectingWord
-            connectBtn.contentDescription = S.scanningEndpoints
-            statusTitle.text = S.scanningEndpoints
-            statusSub.text = profiles.firstOrNull { it.id == autoScanProfileId }?.name ?: ""
+            statusTitle.text = S.statusConnecting
+            statusSub.text = profiles.firstOrNull {
+                it.id == autoScanProfileId
+            }?.name ?: statusSub.text
+        }
+        // v3.0.6: recovery rescan found nothing -> red
+        // Connection failed (until the next connect attempt).
+        if (scanFailed &&
+            autoScanPhase == AutoScanPhase.IDLE) {
+            statusTitle.text = S.statusFailed
+            statusSub.text = S.failConfigDead
         }
         // v1.9.0: same honest hero state while Smart Connect
         // ping-tests the group (a tap cancels the flow).
@@ -3513,6 +4009,10 @@ class MainActivity : Activity() {
             statusTitle.text = S.smartTesting
             statusSub.text = heroSel()?.name ?: ""
         }
+        retryBtn.visibility =
+            if (connected && (healthFailReason.isNotEmpty() || healthChecking))
+                View.VISIBLE else View.GONE
+        retryBtn.text = S.retryNow
         selDot.setTextColor(accent)
         selName.setTextColor(accent)
         selName.text = sel?.name ?: S.noProfileSelected
@@ -3688,24 +4188,63 @@ class MainActivity : Activity() {
         country: String?,
         code: String?,
         ip: String?,
-        loading: Boolean
+        loading: Boolean,
+        clean: IpClean.Result? = null,
+        cleanState: ExitInfo.CleanState = ExitInfo.CleanState.NONE
     ): CharSequence {
         if (country == null) return if (loading) "…" else S.dash
         val flag = ExitInfo.flagEmoji(code)
         val line1 = if (flag.isNotEmpty()) "$flag $country" else country
-        if (ip.isNullOrBlank()) return line1
+        if (ip.isNullOrBlank() && clean == null) return line1
         val sb = android.text.SpannableStringBuilder(line1)
-        sb.append("\n")
-        val start = sb.length
-        sb.append(ip)
-        sb.setSpan(
-            android.text.style.RelativeSizeSpan(0.78f),
-            start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
-        sb.setSpan(
-            android.text.style.ForegroundColorSpan(Ui.TEXT_MUTED),
-            start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-        )
+        if (!ip.isNullOrBlank()) {
+            sb.append("\n")
+            val start = sb.length
+            // v3.0.8: long IPv6 shortened (first/last groups)
+            // so the IP Point line below never clips.
+            sb.append(IpClean.shortenIp(ip))
+            sb.setSpan(
+                android.text.style.RelativeSizeSpan(0.78f),
+                start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            sb.setSpan(
+                android.text.style.ForegroundColorSpan(Ui.TEXT_MUTED),
+                start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
+        // v3.0.5/6: IP cleanliness under the IP, same card.
+        // CHECKING/FAILED are shown too — never silent.
+        val cleanLine: Pair<String, Int>? = when {
+            clean != null -> {
+                // v3.0.7: "IP Point: N" only, coloured by band.
+                S.ipCleanLine(clean.score) to when (
+                    IpClean.pointBand(clean.score)
+                ) {
+                    "green" -> Ui.STATE_GREEN
+                    "yellow" -> Ui.STATE_YELLOW
+                    "orange" -> Ui.STATE_ORANGE
+                    else -> Ui.STATE_RED
+                }
+            }
+            cleanState == ExitInfo.CleanState.CHECKING ->
+                S.ipCleanChecking to Ui.TEXT_MUTED
+            cleanState == ExitInfo.CleanState.FAILED ->
+                S.ipCleanFailed to Ui.TEXT_MUTED
+            else -> null
+        }
+        if (cleanLine != null) {
+            sb.append("\n")
+            val start = sb.length
+            sb.append(cleanLine.first)
+            sb.setSpan(
+                android.text.style.RelativeSizeSpan(0.72f),
+                start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            sb.setSpan(
+                android.text.style.ForegroundColorSpan(cleanLine.second),
+                start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+        }
         return sb
     }
 
@@ -3750,23 +4289,30 @@ class MainActivity : Activity() {
         if (CoreState.status != CoreState.Status.STARTED) return
         if (autoScanPhase != AutoScanPhase.IDLE) return
         val sel = profiles.firstOrNull { it.id == CoreState.profileId } ?: return
-        val isWgMasque = sel.badge in WG_BADGES || sel.badge == MasqueProfile.BADGE
-        if (isWgMasque) {
-            if (!FeatureStore.autoScan(this)) return
-            autoScanPhase = AutoScanPhase.STOPPING_FOR_SCAN
-            autoScanProfileId = sel.id
-            when (CoreState.engine) {
-                CoreEngine.MASQUE -> startService(
-                    Intent(this, MasqueVpnService::class.java)
-                        .setAction(MasqueVpnService.ACTION_STOP))
-                else -> startService(
-                    Intent(this, Cyber6VpnService::class.java)
-                        .setAction(Cyber6VpnService.ACTION_STOP))
-            }
-        } else {
-            if (!FeatureStore.smartConnect(this)) return
-            smartSwitchFromNotification(excludeCurrent = false)
+        // v3.0.5: a network/operator change alone never switches
+        // or rescans a working config. Restart the idle clocks;
+        // the recovery watchdog acts only if traffic actually
+        // freezes (V2Ray ping-first, WG/MASQUE both-cards-zero).
+        // v3.0.7: for WG/MASQUE scanner profiles with AUTO-SCAN
+        // on, arm the network-change rescan: 10 s grace for
+        // traffic to move on the new network, then orange
+        // Scanning + reconnect instead of red forever.
+        val nowMs = System.currentTimeMillis()
+        lastTrafficChangeAt = nowMs
+        lastDownloadChangeAt = nowMs
+        recoveryPingOkUntil = 0L
+        val isWgMasque = sel.badge in WG_BADGES ||
+            sel.badge == MasqueProfile.BADGE
+        if (isWgMasque && isScannerProfile(sel) &&
+            FeatureStore.autoScan(this)
+        ) {
+            networkChangeAt = nowMs
+            networkChangeSessionKey = downloadSessionKey
+            clearHealthState()
+            TaskDiag.log(this,
+                "network change: WG/MASQUE rescan armed (10s grace)")
         }
+        checkRecoveryWatchdog()
     }
 
     private fun currentNetworkLabel(): String {
@@ -3926,7 +4472,8 @@ class MainActivity : Activity() {
             infoValues[2].setTextColor(Ui.TEXT)
             infoValues[2].text = locationText(
                 ExitInfo.country, ExitInfo.countryCode,
-                ExitInfo.exitIp, ExitInfo.loading
+                ExitInfo.exitIp, ExitInfo.loading, ExitInfo.clean,
+                ExitInfo.cleanState
             )
             // LOG — core log lines counted via the status client.
             // v1.0: MASQUE sessions expose no log feed
@@ -4069,6 +4616,20 @@ class MainActivity : Activity() {
     /** Rebuild the V2Ray page's group chip row + info line from scratch. */
     private fun buildGroupChips(page: Page) {
         val row = page.chipRow ?: return
+        // v3.0.9: refresh() runs on every selection/pin; tearing
+        // down and rebuilding the chip row each time is part of
+        // the list flash. Skip when nothing chip-visible changed
+        // (minute bucket keeps the relative-time note honest).
+        val chipKey = page.groupFilter.toString() + "|" +
+            S.allProfiles + "|" +
+            (System.currentTimeMillis() / 60_000L) + "|" +
+            subscriptions.joinToString(",") { sub ->
+                sub.id.toString() + ":" + sub.name + ":" +
+                    sub.lastUpdated + ":" +
+                    profiles.count { it.group == sub.id }
+            }
+        if (chipKey == page.chipKey && row.childCount > 0) return
+        page.chipKey = chipKey
         row.removeAllViews()
         // If the selected subscription was deleted, fall back to All.
         if (page.groupFilter != GROUP_ALL && page.groupFilter != GROUP_MANUAL &&
@@ -5188,7 +5749,9 @@ class MainActivity : Activity() {
         when (st) {
             CoreState.Status.STARTED -> when (autoScanPhase) {
                 AutoScanPhase.DIRECT -> onDirectAutoScanStarted()
-                AutoScanPhase.CONNECTING -> endAutoScanFlow()
+                // v3.0.8: validate real traffic before showing
+                // Connected/green after a scan reconnect.
+                AutoScanPhase.CONNECTING -> onScanConnectStarted()
                 else -> Unit
             }
             CoreState.Status.ERROR -> {
@@ -5199,7 +5762,8 @@ class MainActivity : Activity() {
                 }
             }
             CoreState.Status.STOPPED -> when (autoScanPhase) {
-                AutoScanPhase.CONNECTING -> endAutoScanFlow()
+                AutoScanPhase.CONNECTING ->
+                    if (!scanValidationRetrying) endAutoScanFlow()
                 AutoScanPhase.STOPPING_FOR_SCAN -> {
                     val sel = profiles.firstOrNull { it.id == autoScanProfileId }
                     if (sel == null) endAutoScanFlow() else beginAutoScanFlow(sel)
@@ -5261,9 +5825,9 @@ class MainActivity : Activity() {
                     ) {
                         storePingResult(profileId, measured)
                         refresh()
-                        if (measured < 0 &&
-                            FeatureStore.smartConnect(this@MainActivity)
-                        ) smartSwitchFromNotification()
+                        // v3.0.5: a failed post-connect ping alone
+                        // never switches; the watchdog decides
+                        // only on a real download stall.
                     }
                 }
             }, 1500)
@@ -5303,9 +5867,7 @@ class MainActivity : Activity() {
                     )
                     ProfileStore.save(this@MainActivity, profiles)
                     refresh()
-                    if (measured < 0 &&
-                        FeatureStore.smartConnect(this@MainActivity)
-                    ) smartSwitchFromNotification()
+                    // v3.0.5: see above — no ping-only switch.
                 }
             }.start()
         }, 1500)
@@ -5422,6 +5984,7 @@ class MainActivity : Activity() {
             autoScanProfileId != profileId
         ) return
         autoScanPhase = AutoScanPhase.STOPPING_FOR_SCAN
+        autoScanStage = AutoScanStage.ENDPOINT
         toast(S.autoScanDirectFailedNote)
         val sel = profiles.firstOrNull { it.id == profileId }
         if (sel?.badge == "MASQUE") {
@@ -5463,6 +6026,8 @@ class MainActivity : Activity() {
 
     private fun beginAutoScanFlow(sel: Profile) {
         autoScanPhase = AutoScanPhase.SCANNING
+        // v3.0.9: endpoint scan FIRST, always.
+        autoScanStage = AutoScanStage.ENDPOINT
         autoScanProfileId = sel.id
         autoScanHits = emptyList()
         autoScanIndex = -1
@@ -5756,6 +6321,9 @@ class MainActivity : Activity() {
             autoSniDone = true; finishAutoScan(); return
         }
         autoSniScanning = true
+        // v3.0.9: SNI scan SECOND, after the endpoint scan.
+        autoScanStage = AutoScanStage.SNI
+        refresh() // orange SCANNING hero (v3.0.7)
         synchronized(autoSniResults) { autoSniResults.clear() }
         val endpoint = if (best != null) {
             MasqueProfile.formatEndpointPort(best.ip, best.port)
@@ -5785,6 +6353,10 @@ class MainActivity : Activity() {
         if (!autoSniScanning) return
         autoSniScanning = false
         autoSniDone = true
+        // v3.0.9: NO refresh here — it re-labelled the hero
+        // Scanning Endpoint between the SNI scan and Connecting.
+        // finishAutoScan -> onAutoScanResults sets the
+        // CONNECTING stage and refreshes once, blue.
         val bestSni = synchronized(autoSniResults) {
             autoSniResults.entries.filter { it.value >= 0 }
                 .minByOrNull { it.value }?.key
@@ -5926,6 +6498,21 @@ class MainActivity : Activity() {
         // whether or not any endpoint answered.
         ScanPrefs.saveLastScanAt(this, sel.badge, sel.id)
         autoScanPhase = AutoScanPhase.CONNECTING
+        // v3.0.9: both scans done -> blue Connecting, then
+        // Connected on real-traffic proof. Recovery orange ends
+        // here too.
+        autoScanStage = AutoScanStage.CONNECTING
+        if (hits.isEmpty() && recoveryScanning) {
+            // v3.0.6: recovery rescan found nothing -> red
+            // Connection failed; do not redial the dead endpoint.
+            recoveryScanning = false
+            scanFailed = true
+            endAutoScanFlow()
+            refresh()
+            return
+        }
+        recoveryScanning = false
+        refresh() // blue Connecting
         if (hits.isEmpty()) {
             // Honest fallback: no responder — connect with the
             // current endpoint anyway, and say so.
@@ -5966,16 +6553,148 @@ class MainActivity : Activity() {
         return updated
     }
 
+    /**
+     * v3.0.8: a scan (connect-time or recovery) just reconnected.
+     * The core reporting STARTED is not proof the tunnel carries
+     * traffic (WireGuard reports up with a dead peer), so probe
+     * real HTTPS through the tunnel while the hero stays orange
+     * Scanning. Only a passing probe ends the flow and shows
+     * Connected/green; a failing probe tries the next scanned
+     * endpoint, and red Connection failed appears only when no
+     * endpoint validates. Skipped when our own traffic does not
+     * ride the tunnel (ONLY_SELECTED per-app / custom routing),
+     * same exemption as the direct-attempt validation.
+     */
+    private fun onScanConnectStarted() {
+        val sel = profiles.firstOrNull { it.id == autoScanProfileId }
+        if (sel == null ||
+            PerAppStore.selection(this).includePackages() != null ||
+            FeatureStore.customRouting(this).hasActiveRules
+        ) {
+            scanValidationPending = false
+            endAutoScanFlow()
+            refresh()
+            return
+        }
+        scanValidationPending = true
+        val token = ++scanValidationToken
+        val profileId = sel.id
+        val sessionKey = CoreState.profileId.toString() + "@" +
+            CoreState.startedAtMillis
+        refresh() // orange Scanning, never false Connected
+        Thread {
+            val ok = directTunnelTrafficOk()
+            handler.post {
+                if (token != scanValidationToken ||
+                    autoScanPhase != AutoScanPhase.CONNECTING ||
+                    autoScanProfileId != profileId ||
+                    CoreState.status != CoreState.Status.STARTED ||
+                    CoreState.profileId.toString() + "@" +
+                        CoreState.startedAtMillis != sessionKey
+                ) return@post
+                if (ok) {
+                    scanValidationPending = false
+                    scanFailed = false
+                    endAutoScanFlow()
+                    refresh()
+                } else {
+                    // Dead endpoint: next scanned candidate, or
+                    // honest red when none is left. Keep the
+                    // orange Scanning state across the retry.
+                    maybeAutoScanRetry(fromValidation = true)
+                    refresh()
+                }
+            }
+        }.start()
+    }
+
     /** Engine ERROR during the flow: retry with the next-best endpoint. */
-    private fun maybeAutoScanRetry() {
+    private fun maybeAutoScanRetry(fromValidation: Boolean = false) {
         if (autoScanPhase != AutoScanPhase.CONNECTING) return
         val next = autoScanIndex + 1
         if (next >= autoScanHits.size) {
+            // v3.0.8: red only now — the scan ran and no
+            // endpoint validated. A validation failure stops
+            // the dead tunnel so red never sits on a live-but-
+            // dead session claiming DISCONNECT.
+            if (recoveryScanning || fromValidation) {
+                recoveryScanning = false
+                scanFailed = true
+            }
+            scanValidationPending = false
+            if (fromValidation) {
+                val sel = profiles.firstOrNull { it.id == autoScanProfileId }
+                if (sel?.badge == "MASQUE") {
+                    startService(
+                        Intent(this, MasqueVpnService::class.java)
+                            .setAction(MasqueVpnService.ACTION_STOP)
+                    )
+                } else if (sel != null) {
+                    startService(
+                        Intent(this, Cyber6VpnService::class.java)
+                            .setAction(Cyber6VpnService.ACTION_STOP)
+                    )
+                }
+            }
             endAutoScanFlow()
+            refresh()
             return
         }
+        // Keep orange Scanning across the endpoint retry.
+        if (fromValidation) scanValidationPending = true
         autoScanIndex = next
         toast(S.autoScanRetryNote)
+        if (fromValidation) {
+            // The dead tunnel is still STARTED: stop it first
+            // and dial the next endpoint only once it is down,
+            // so the STARTED transition (and its validation)
+            // fires for the new endpoint too.
+            scanValidationRetrying = true
+            val sel0 = profiles.firstOrNull { it.id == autoScanProfileId }
+            if (sel0?.badge == "MASQUE") {
+                startService(
+                    Intent(this, MasqueVpnService::class.java)
+                        .setAction(MasqueVpnService.ACTION_STOP)
+                )
+            } else if (sel0 != null) {
+                startService(
+                    Intent(this, Cyber6VpnService::class.java)
+                        .setAction(Cyber6VpnService.ACTION_STOP)
+                )
+            }
+            var waitedMs = 0L
+            fun poll() {
+                if (autoScanPhase != AutoScanPhase.CONNECTING ||
+                    !scanValidationRetrying
+                ) return
+                if (CoreState.status != CoreState.Status.STARTED &&
+                    CoreState.status != CoreState.Status.STOPPING
+                ) {
+                    scanValidationRetrying = false
+                    val sel = profiles.firstOrNull { it.id == autoScanProfileId }
+                    if (sel == null) {
+                        endAutoScanFlow(); refresh()
+                    } else {
+                        startConnect(applyAutoEndpoint(sel, autoScanHits[next]))
+                        refresh()
+                    }
+                    return
+                }
+                waitedMs += 500L
+                if (waitedMs >= 15_000L) {
+                    scanValidationRetrying = false
+                    scanValidationPending = false
+                    recoveryScanning = false
+                    scanFailed = true
+                    endAutoScanFlow()
+                    refresh()
+                    return
+                }
+                handler.postDelayed({ poll() }, 500L)
+            }
+            handler.postDelayed({ poll() }, 500L)
+            return
+        }
         // A short beat lets the failed engine's service finish
         // its teardown before the fresh attempt starts.
         handler.postDelayed({
@@ -5990,8 +6709,13 @@ class MainActivity : Activity() {
     }
 
     private fun endAutoScanFlow() {
+        if (connected) recoveryScanning = false
+        scanValidationPending = false
+        scanValidationRetrying = false
+        scanValidationToken++
         autoScanDirectValidationToken++
         autoScanPhase = AutoScanPhase.IDLE
+        autoScanStage = AutoScanStage.NONE
         autoScanProfileId = -1L
         autoScanHits = emptyList()
         autoScanIndex = -1
@@ -6001,6 +6725,8 @@ class MainActivity : Activity() {
 
     /** User tapped the hero mid-scan: cancel the flow, stay stopped. */
     private fun cancelAutoScanFlow() {
+        recoveryScanning = false
+        scanFailed = false
         CoreState.markUserStop()
         if (autoScanPhase == AutoScanPhase.SCANNING) {
             val sel = profiles.firstOrNull { it.id == autoScanProfileId }
@@ -6259,6 +6985,7 @@ class MainActivity : Activity() {
     }
 
     private fun toggleConnect(exactProfile: Profile? = null) {
+        scanFailed = false
         when (CoreState.status) {
             CoreState.Status.STARTING, CoreState.Status.STARTED, CoreState.Status.STOPPING -> {
                 CoreState.markUserStop()
@@ -6357,7 +7084,14 @@ class MainActivity : Activity() {
         // with the toggle OFF) takes the ordinary direct path.
         if (FeatureStore.autoScan(this) && isScannerProfile(sel)) {
             val lastScanAt = ScanPrefs.loadLastScanAt(this, sel.badge, sel.id)
-            if (AutoScanPolicy.shouldScanBeforeConnect(
+            // v3.0.9 (user order): MASQUE with AUTO-SCAN on
+            // ALWAYS scans first — Scanning Endpoint, then
+            // Scanning SNI, then Connecting, then Connected.
+            // The 24-hour direct-first cadence remains for WARP
+            // only; a direct MASQUE attempt put Connecting
+            // before/between the scans.
+            if (sel.badge == "MASQUE" ||
+                AutoScanPolicy.shouldScanBeforeConnect(
                     lastScanAt,
                     System.currentTimeMillis()
                 )

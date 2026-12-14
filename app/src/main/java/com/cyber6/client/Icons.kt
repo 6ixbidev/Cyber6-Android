@@ -172,3 +172,74 @@ class CopyIconView(ctx: Context) : View(ctx) {
         canvas.drawRoundRect(front, rad, rad, strokePaint)
     }
 }
+
+/**
+ * v3.0.8: pushpin for pinning a config card, drawn (no glyph
+ * trust). v3.0.9: the first drawing (head bar + trapezoid body,
+ * tilted) read as a funnel on the user's phone, so this is the
+ * classic Material "push_pin" silhouette instead — flat top,
+ * shoulders flaring to a collar, straight needle — drawn small
+ * (~19 dp) and upright. [pinned] = filled neon; unpinned =
+ * muted outline. The view itself is the touch target — callers
+ * size it generously (>= 40 dp wide) while the drawn pin stays
+ * small.
+ */
+class PinIconView(ctx: Context) : View(ctx) {
+
+    var pinned: Boolean = false
+        set(value) { field = value; invalidate() }
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    init {
+        isFocusable = false
+        isFocusableInTouchMode = false
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val density = resources.displayMetrics.density
+        // Drawn pin ~19 dp, centred; the touch area is the
+        // whole view.
+        val size = min(min(width, height).toFloat(), 19f * density)
+        val left = (width - size) / 2f
+        val top = (height - size) / 2f
+        val u = size / 24f // Material push_pin is a 24-unit grid
+        fun x(v: Float) = left + v * u
+        fun y(v: Float) = top + v * u
+        // Material push_pin path (24x24), drawn with lines and
+        // quadratic corners so no path-parser is needed.
+        val path = android.graphics.Path().apply {
+            moveTo(x(16f), y(9f))
+            lineTo(x(16f), y(4f))
+            lineTo(x(17f), y(4f))
+            quadTo(x(18f), y(4f), x(18f), y(3f))
+            quadTo(x(18f), y(2f), x(17f), y(2f))
+            lineTo(x(7f), y(2f))
+            quadTo(x(6f), y(2f), x(6f), y(3f))
+            quadTo(x(6f), y(4f), x(7f), y(4f))
+            lineTo(x(8f), y(4f))
+            lineTo(x(8f), y(9f))
+            quadTo(x(8f), y(11f), x(6f), y(12f))
+            lineTo(x(4f), y(12f))
+            lineTo(x(4f), y(14f))
+            lineTo(x(11f), y(14f))
+            lineTo(x(11f), y(21f))
+            quadTo(x(11f), y(22f), x(12f), y(22f))
+            quadTo(x(13f), y(22f), x(13f), y(21f))
+            lineTo(x(13f), y(14f))
+            lineTo(x(20f), y(14f))
+            lineTo(x(20f), y(12f))
+            lineTo(x(18f), y(12f))
+            quadTo(x(16f), y(11f), x(16f), y(9f))
+            close()
+        }
+        paint.color = if (pinned) Ui.NEON else Ui.TEXT_MUTED
+        paint.style = if (pinned) Paint.Style.FILL else Paint.Style.STROKE
+        paint.strokeWidth = 1.5f * density
+        canvas.drawPath(path, paint)
+    }
+}

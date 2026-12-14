@@ -211,6 +211,9 @@ class XrayVpnService : VpnService() {
     @Volatile private var startedAt: Long = 0L
     // v1.9.3: notification Pause/Resume + location line.
     @Volatile private var paused = false
+    // v3.0.5: once stopping/destroyed, never re-post the
+    // notification (MIUI kept the re-posted one after close).
+    @Volatile private var notifAlive = false
     @Volatile private var notifLocation: String? = null
     @Volatile private var notifText: String = "Connecting…"
     @Volatile private var notifSpeedLine: String? = null
@@ -235,12 +238,27 @@ class XrayVpnService : VpnService() {
     private val stopping = AtomicBoolean(false)
     private val heartbeatArmed = AtomicBoolean(false)
 
-    /** Diagnostic only: never auto-disconnects (user rule). */
+    /** v3.0.7: user removed the task -> stop (Pause exempt). */
     private fun armHeartbeat() {
         TaskGuardService.start(this)
         if (heartbeatArmed.compareAndSet(false, true)) {
-            TaskHeartbeat.watch(this, heartbeatArmed, "xray") {}
+            TaskHeartbeat.watch(this, heartbeatArmed, "xray") {
+                onTaskGone()
+            }
         }
+    }
+
+    private fun onTaskGone() {
+        if (paused) {
+            TaskDiag.log(this, "xray task gone: paused, keeping")
+            return
+        }
+        ExternalState.markIntentionalStop(this)
+        disarmHeartbeat()
+        notifAlive = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnNotification.cancelAllStale(this)
+        stopXray()
     }
 
     private fun disarmHeartbeat() {
@@ -333,9 +351,8 @@ class XrayVpnService : VpnService() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Diagnostic only (user rule 2026-12-13): the app
-        // never auto-disconnects anything by itself.
-        TaskDiag.log(this, "xray onTaskRemoved (not stopping)")
+        TaskDiag.log(this, "xray onTaskRemoved paused=$paused")
+        onTaskGone()
         super.onTaskRemoved(rootIntent)
     }
 
@@ -345,8 +362,13 @@ class XrayVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        if (!paused) ExternalState.markDisconnected(this)
-        runCatching { notificationManager().cancel(NOTIFICATION_ID) }
+        if (!paused) {
+            notifAlive = false
+            ExternalState.markDisconnected(this)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { notificationManager().cancel(NOTIFICATION_ID) }
+            VpnNotification.cancelAllStale(this)
+        }
         // Last-resort cleanup if the process is torn down.
         stopTunnelLayer()
         runCatching { invoke("stopXray", null) }
@@ -612,8 +634,10 @@ class XrayVpnService : VpnService() {
             } finally {
                 stopping.set(false)
                 if (!pause) {
+                    notifAlive = false
                     ExternalState.markDisconnected(this)
                     runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    VpnNotification.cancel(this)
                     stopSelf()
                 }
             }
@@ -621,10 +645,12 @@ class XrayVpnService : VpnService() {
     }
 
     private fun dismissPaused(startId: Int) {
+        notifAlive = false
         paused = false
         ExternalState.setPaused(this, false)
         ExternalState.markDisconnected(this)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnNotification.cancel(this)
         stopSelf(startId)
     }
 
@@ -932,6 +958,7 @@ class XrayVpnService : VpnService() {
     }
 
     private fun startForegroundWithNotification(text: String) {
+        notifAlive = true
         val notification = buildNotification(text)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -949,6 +976,7 @@ class XrayVpnService : VpnService() {
     }
 
     private fun updateNotification(text: String) {
+        if (!notifAlive && !paused) return
         notifText = text
         if (!text.startsWith("Connected")) {
             notifSpeedLine = null
@@ -966,7 +994,7 @@ class XrayVpnService : VpnService() {
             val upRate = ((upTotal - lastSpeedUp) / dt).toLong()
             notifSpeedLine = VpnNotification.speedLine(downRate, upRate)
             ExternalState.saveLive(this, downRate, upRate, downTotal, upTotal)
-            if (!paused && notifText.startsWith("Connected")) {
+            if (notifAlive && !paused && notifText.startsWith("Connected")) {
                 runCatching {
                     if (FeatureStore.shouldRefreshNotification(this)) notificationManager().notify(NOTIFICATION_ID, buildNotification(notifText))
                 }

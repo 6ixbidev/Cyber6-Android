@@ -42,7 +42,12 @@ data class Profile(
     // TLS/REALITY handshake (see TlsFragment.supports); every
     // other profile ignores it. Added in v1.7.0 — older stored
     // profiles have no "tlsFragment" key and load as Off.
-    val tlsFragment: String = ""
+    val tlsFragment: String = "",
+    // v3.0.8: user-pinned config (pin icon on the card).
+    // Pinned configs sort above the rest, right after the
+    // selected config (which always stays first). Older
+    // stored profiles have no "pinned" key and load unpinned.
+    val pinned: Boolean = false
 )
 
 /**
@@ -58,6 +63,7 @@ object ProfileJson {
         .put("lastPingMs", p.lastPingMs).put("pingAt", p.pingAt)
         .put("engine", p.engine)
         .put("tlsFragment", p.tlsFragment)
+        .put("pinned", p.pinned)
 
     fun fromJson(o: JSONObject): Profile {
         val badge = o.getString("badge")
@@ -81,7 +87,9 @@ object ProfileJson {
             o.optString("engine", ""),
             // Migration: pre-v1.7.0 entries have no
             // "tlsFragment" key and load as Off ("").
-            TlsFragmentMode.fromStored(o.optString("tlsFragment", "")).stored)
+            TlsFragmentMode.fromStored(o.optString("tlsFragment", "")).stored,
+            // Migration: pre-v3.0.8 entries have no "pinned" key.
+            o.optBoolean("pinned", false))
     }
 
     fun encodeList(list: List<Profile>): String {
@@ -493,13 +501,19 @@ object ProfileParser {
  * already triggers.
  */
 object ProfileOrdering {
+    /**
+     * v3.0.8 order: selected first (fixed rule, every state),
+     * then user-pinned configs, then the rest — each group
+     * keeping the active sort order (stable).
+     */
     fun pinnedFirst(items: List<Profile>, selectedId: Long): List<Profile> {
         if (items.size < 2) return items
-        val idx = items.indexOfFirst { it.id == selectedId }
-        if (idx <= 0) return items
+        val selected = items.firstOrNull { it.id == selectedId }
+        val rest = items.filter { it.id != selectedId }
         val out = ArrayList<Profile>(items.size)
-        out.add(items[idx])
-        items.forEachIndexed { i, p -> if (i != idx) out.add(p) }
+        if (selected != null) out.add(selected)
+        out.addAll(rest.filter { it.pinned })
+        out.addAll(rest.filter { !it.pinned })
         return out
     }
 }

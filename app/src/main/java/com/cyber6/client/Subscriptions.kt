@@ -224,7 +224,10 @@ object SubscriptionParser {
             p.copy(
                 group = subId,
                 engine = local?.engine ?: p.engine,
-                tlsFragment = local?.tlsFragment ?: p.tlsFragment
+                tlsFragment = local?.tlsFragment ?: p.tlsFragment,
+                // v3.0.8: a user pin survives a subscription
+                // refresh of the exact same config.
+                pinned = local?.pinned ?: p.pinned
             )
         }
     }

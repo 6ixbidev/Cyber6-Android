@@ -1193,6 +1193,13 @@ object ExitInfo {
         private set
     @Volatile var loading: Boolean = false
         private set
+    /** v3.0.5: exit-IP cleanliness (IpClean), null until checked. */
+    @Volatile var clean: IpClean.Result? = null
+        private set
+    /** v3.0.6: cleanliness UI state — never silent. */
+    enum class CleanState { NONE, CHECKING, DONE, FAILED }
+    @Volatile var cleanState: CleanState = CleanState.NONE
+        private set
 
     @Volatile private var sessionKey: String = ""
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -1229,6 +1236,8 @@ object ExitInfo {
         country = null
         countryCode = null
         exitIp = null
+        clean = null
+        cleanState = CleanState.NONE
         loading = true
         notifyListener()
         Thread {
@@ -1263,6 +1272,44 @@ object ExitInfo {
                                 )
                             }
                         }
+                        // v3.0.5/6: cleanliness of the exit IP.
+                        // v3.0.6: visible CHECKING/FAILED states
+                        // (never silent), up to 3 attempts, and
+                        // the fetch rides the tunnel transport
+                        // (direct fetches to the check sources
+                        // can be filtered on the direct network).
+                        val ip = exitIp
+                        if (ip != null && key == sessionKey) {
+                            cleanState = CleanState.CHECKING
+                            notifyListener()
+                            var found: IpClean.Result? = null
+                            for (attempt in 0..2) {
+                                if (key != sessionKey) break
+                                if (attempt > 0) Thread.sleep(2_500L)
+                                found = runCatching {
+                                    IpClean.query(ip) { url ->
+                                        when {
+                                            viaVpnNetwork ->
+                                                GeoIp.fetchViaVpnNetwork(url)
+                                            socksPort > 0 ->
+                                                Socks5Http.getHttps(
+                                                    socksPort, url,
+                                                    timeoutMs = 8_000)
+                                            else -> GeoIp.fetchDirect(url)
+                                        }
+                                    }
+                                }.getOrNull()
+                                if (found != null) break
+                            }
+                            if (key == sessionKey) {
+                                clean = found
+                                cleanState = if (found != null)
+                                    CleanState.DONE else CleanState.FAILED
+                                if (found == null) Log.w(
+                                    TAG, "ip cleanliness check failed")
+                                notifyListener()
+                            }
+                        }
                         break
                     }
                     if (attempt < retryDelaysMs.lastIndex) {
@@ -1292,6 +1339,8 @@ object ExitInfo {
         country = null
         countryCode = null
         exitIp = null
+        clean = null
+        cleanState = CleanState.NONE
         loading = false
         notifyListener()
     }

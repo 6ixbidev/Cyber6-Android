@@ -131,6 +131,15 @@
         <!-- Recents-swipe guard in the MAIN process: engine
              services in :xray/:masque never get onTaskRemoved
              on MIUI clear-all. -->
+        <!-- v3.0.6: delayed stale-notification cleanup (MIUI). -->
+        <receiver
+            android:name=".NotifCleanupReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.cyber6.client.NOTIF_CLEANUP" />
+            </intent-filter>
+        </receiver>
+
         <service
             android:name=".TaskGuardService"
             android:exported="false" />

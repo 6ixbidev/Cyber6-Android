@@ -62,6 +62,9 @@ object Ui {
     val STATE_GREEN_SOFT: Int get() = Color.parseColor("#3DA56B")
     val STATE_PURPLE: Int get() = if (light) Color.parseColor("#9333EA") else Color.parseColor("#A855F7")
     val STATE_RED: Int get() = if (light) Color.parseColor("#D64545") else Color.parseColor("#EF7D7D")
+    val STATE_YELLOW: Int get() = if (light) Color.parseColor("#B45309") else Color.parseColor("#FACC15")
+    /** v3.0.6: orange Scanning state (WG/MASQUE rescan). */
+    val STATE_ORANGE: Int get() = if (light) Color.parseColor("#E85D04") else Color.parseColor("#FF7A1A")
 
     // ---- text ----
     val TEXT: Int get() = if (light) Color.parseColor("#102A43") else Color.parseColor("#FFFFFF")
@@ -109,26 +112,39 @@ object Ui {
         if (light) view.elevation = dp(ctx, elevDp).toFloat()
     }
 
-    /** Rounded card; [selected] swaps the border for a neon one + faint neon tint. */
-    fun cardBg(ctx: Context, selected: Boolean = false, radiusDp: Int = 16): GradientDrawable =
+    /**
+     * Rounded card; [selected] swaps the border for a neon one
+     * + faint neon tint. v3.0.8: [pinned] (user-pinned config)
+     * gets a stronger neon border glow too (user rule).
+     */
+    fun cardBg(
+        ctx: Context, selected: Boolean = false, radiusDp: Int = 16,
+        pinned: Boolean = false
+    ): GradientDrawable =
         GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             cornerRadius = dp(ctx, radiusDp).toFloat()
-            setColor(if (selected) NEON_TINT else CARD)
-            setStroke(dp(ctx, if (selected) 2 else 1), if (selected) NEON else CARD_BORDER)
+            setColor(if (selected || pinned) NEON_TINT else CARD)
+            setStroke(
+                dp(ctx, if (selected || pinned) 2 else 1),
+                if (selected || pinned) NEON else CARD_BORDER
+            )
         }
 
     /** Card background with press feedback (pressed = slightly lifted fill). */
-    fun cardBgState(ctx: Context, selected: Boolean = false, radiusDp: Int = 16): StateListDrawable =
+    fun cardBgState(
+        ctx: Context, selected: Boolean = false, radiusDp: Int = 16,
+        pinned: Boolean = false
+    ): StateListDrawable =
         StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed),
                 GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(ctx, radiusDp).toFloat()
-                    setColor(if (selected) NEON_TINT else CARD_PRESSED)
-                    setStroke(dp(ctx, if (selected) 2 else 1), if (selected) NEON else NEON)
+                    setColor(if (selected || pinned) NEON_TINT else CARD_PRESSED)
+                    setStroke(dp(ctx, if (selected || pinned) 2 else 1), NEON)
                 })
-            addState(intArrayOf(), cardBg(ctx, selected, radiusDp))
+            addState(intArrayOf(), cardBg(ctx, selected, radiusDp, pinned))
         }
 
     /** Small pill badge: translucent neon fill, neon text (set by caller). */

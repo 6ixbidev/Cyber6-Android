@@ -3,6 +3,7 @@ package com.cyber6.client
 import android.app.Notification
 import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.drawable.Icon
@@ -22,8 +23,73 @@ object VpnNotification {
     /** Remove the shared VPN notification (never on Pause). */
     fun cancel(ctx: Context) {
         runCatching {
-            (ctx.getSystemService(Context.NOTIFICATION_SERVICE)
-                as android.app.NotificationManager).cancel(ID)
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+                as android.app.NotificationManager
+            // v3.0.6: MIUI keeps the FGS notification after
+            // stopForeground(REMOVE) alone (field report, twice).
+            // Cancel every VPN notification id explicitly,
+            // including the legacy 1002/1003.
+            nm.cancel(ID)
+            nm.cancel(1002)
+            nm.cancel(1003)
+            nm.cancel(73) // auto-connect FGS
+        }
+    }
+
+    /**
+     * v3.0.7: cancel EVERY Cyber6 notification that can be
+     * stale after close-all / full disconnect: VPN 1001-1003,
+     * auto-connect 73, kill-switch 76 (only when not actually
+     * blocking) and Share 77 (only when Share is off). The
+     * user kept seeing a leftover notification on Xiaomi
+     * after closing the app; whichever of these it was, it
+     * goes now. Never call while Paused (Pause keeps its
+     * notification for Resume).
+     */
+    fun cancelAllStale(ctx: Context) {
+        runCatching {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE)
+                as android.app.NotificationManager
+            nm.cancel(ID)
+            nm.cancel(1002)
+            nm.cancel(1003)
+            nm.cancel(73)
+            if (!ExternalState.killSwitchActive(ctx)) nm.cancel(76)
+            if (!FeatureStore.shareHttp(ctx) &&
+                !FeatureStore.shareLan(ctx)
+            ) nm.cancel(77)
+        }
+    }
+
+    /**
+     * v3.0.6: schedule delayed re-cancels after a full
+     * disconnect. MIUI can resurrect/keep the notification
+     * when the task is cleared right after disconnect, when
+     * no app code runs anymore; an alarm wakes the cleanup
+     * receiver, which cancels only if still disconnected
+     * and not Paused (Pause keeps its notification).
+     */
+    fun scheduleCleanup(ctx: Context) {
+        runCatching {
+            val am = ctx.getSystemService(Context.ALARM_SERVICE)
+                as android.app.AlarmManager
+            val now = System.currentTimeMillis()
+            // v3.0.7: four stages — MIUI can resurrect the
+            // notification well after the first cancels.
+            for ((code, delay) in listOf(
+                6101 to 2_000L, 6102 to 8_000L,
+                6103 to 20_000L, 6104 to 45_000L
+            )) {
+                val pi = PendingIntent.getBroadcast(
+                    ctx, code,
+                    Intent(ctx, NotifCleanupReceiver::class.java)
+                        .setAction(NotifCleanupReceiver.ACTION),
+                    PendingIntent.FLAG_IMMUTABLE or
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                )
+                am.setAndAllowWhileIdle(
+                    android.app.AlarmManager.RTC_WAKEUP, now + delay, pi)
+            }
         }
     }
 

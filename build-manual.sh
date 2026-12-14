@@ -1,6 +1,6 @@
 ## Offline manual build of Cyber6-v1.8.0.apk — no Gradle, no network.
 # Offline manual build of Cyber6 v1.8.0 — no Gradle, no network.
-# Mirrors the proven Spoty6 approach (see a proven manual-build approach):
+# Mirrors the proven Spoty6 approach (see ~/workspace/spoti6-app/build-manual.sh):
 # the VM blocks direct TCP from Java, so Gradle cannot fetch the AGP.
 #
 # The sing-box-lx core: core/spike/libbox.aar (arm64-v8a, with_awg +
@@ -61,13 +61,13 @@ else
   KS_ALIAS="androiddebugkey"
 fi
 
-VERSION_CODE=156
-VERSION_NAME=3.0.4
+VERSION_CODE=161
+VERSION_NAME=3.0.9
 ABIS="${ABIS:-arm64-v8a}"
 case "$ABIS" in
-  "arm64-v8a") APK_NAME="Cyber6-v3.0.4-arm64-v8a.apk" ;;
-  "armeabi-v7a") APK_NAME="Cyber6-v3.0.4-armeabi-v7a.apk" ;;
-  *) APK_NAME="Cyber6-v3.0.4-universal.apk" ;;
+  "arm64-v8a") APK_NAME="Cyber6-v${VERSION_NAME}-arm64-v8a.apk" ;;
+  "armeabi-v7a") APK_NAME="Cyber6-v${VERSION_NAME}-armeabi-v7a.apk" ;;
+  *) APK_NAME="Cyber6-v${VERSION_NAME}-universal.apk" ;;
 esac
 # v1.3.0: tun2socks for the Xray leg (hev-socks5-tunnel, C).
 HEV_SO="core/tun2socks/prebuilt/arm64-v8a/libhev-socks5-tunnel.so"

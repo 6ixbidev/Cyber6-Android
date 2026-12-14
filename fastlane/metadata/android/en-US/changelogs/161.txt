@@ -1,0 +1,7 @@
+Pin your favourite configs to the top of the list
+Orange Scanning state with Scanning Endpoints / Endpoint / SNI labels
+Yellow Checking state before Connection failed
+IP Point under your IP, coloured by score
+WireGuard/MASQUE rescan on network change, no false Connected
+Smoother config list, no flicker on selection
+Stronger YouTube ad blocker

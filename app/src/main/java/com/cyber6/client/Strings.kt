@@ -186,6 +186,17 @@ object S {
     val statusConnecting get() = t("Connecting…", "در حال اتصال…")
     val statusDisconnecting get() = t("Disconnecting…", "در حال قطع…")
     val statusFailed get() = t("Connection failed", "اتصال ناموفق بود")
+    val statusChecking get() = t("Checking…", "در حال بررسی…")
+    val failNoInternet get() = t("No internet — waiting for the network", "اینترنت نیست — منتظر شبکه‌ایم")
+    val failConfigDead get() = t("The config is not answering", "کانفیگ جواب نمی‌ده")
+    fun retryIn(sec: Int) = t("Retrying in ${sec}s", "تلاش مجدد تا ${sec} ثانیه دیگر")
+    val retryNow get() = t("Retry", "تلاش مجدد")
+    // v3.0.7 (user rule): exactly "IP Point: N", nothing else.
+    fun ipCleanLine(score: Int) = "IP Point: $score"
+    val ipCleanChecking get() = "IP Point: …"
+    val ipCleanFailed get() = "IP Point: —"
+    val scanningWord get() = t("SCANNING", "در حال اسکن")
+    val statusScanning get() = t("Scanning…", "در حال اسکن…")
     val secureLine get() = t("Your connection is secure", "اتصال شما امن است")
     val tapHintLine get() = t("Tap the button to connect", "برای اتصال، دکمه را بزنید")
     val selectedLabel get() = t("Selected", "انتخاب‌شده")
@@ -239,6 +250,9 @@ object S {
     val importLabel get() = t("Import", "وارد کردن")
     val details get() = t("Details", "جزئیات")
     val pingBtn get() = t("Ping", "پینگ")
+    // v3.0.8: pin/unpin a config card (accessibility labels).
+    val pinConfig get() = t("Pin config", "پین کردن کانفیگ")
+    val unpinConfig get() = t("Unpin config", "آن‌پین کردن کانفیگ")
     val selectedMark get() = t("✓ Selected", "✓ انتخاب‌شده")
     val notTested get() = t("Not tested", "تست نشده")
     val testing get() = t("Testing…", "در حال تست…")
@@ -580,6 +594,11 @@ object S {
         t("Fresh scan every 24 hours; otherwise connects directly and scans only on failure",
           "هر ۲۴ ساعت اسکن تازه؛ در بقیه اتصال‌ها مستقیم و فقط هنگام خطا اسکن می‌شود")
     val scanningEndpoints get() = t("Scanning endpoints…", "در حال اسکن اندپوینت‌ها…")
+    // v3.0.8 (user rule): scan-type subtitle under the button,
+    // exact wording in both languages.
+    val scanningEndpointsLabel get() = "Scanning Endpoints"
+    val scanningEndpointLabel get() = "Scanning Endpoint"
+    val scanningSniLabel get() = "Scanning SNI"
     val autoScanNoneNote get() =
         t("No endpoint answered — connecting with the current endpoint",
           "اندپوینتی پاسخ نداد — با اندپوینت فعلی وصل می‌شم")

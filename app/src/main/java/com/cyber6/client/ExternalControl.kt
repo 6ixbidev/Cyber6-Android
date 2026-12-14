@@ -188,6 +188,10 @@ object ExternalState {
         updateWidget(ctx)
     }
 
+    fun statusName(ctx: Context): String =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_STATUS, "") ?: ""
+
     fun engine(ctx: Context): String =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString(KEY_ENGINE, "") ?: ""
@@ -198,6 +202,7 @@ object ExternalState {
         // the shared VPN notification must never outlive it.
         // Pause never calls this, so its notification stays.
         VpnNotification.cancel(ctx)
+        VpnNotification.scheduleCleanup(ctx)
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_STATUS, CoreState.Status.STOPPED.name)
             .putBoolean(KEY_PAUSED, false)
@@ -229,6 +234,74 @@ object ExternalState {
     fun killSwitchActive(ctx: Context): Boolean =
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_KILL_ACTIVE, false)
+
+    /**
+     * v3.0.7: is an engine FGS actually running right now?
+     * The persisted status can lie after MIUI clear-all
+     * kills the processes (status stays STARTED, tunnel is
+     * gone) — that stale STARTED made the notification
+     * cleanup receiver believe a live tunnel existed and
+     * keep the leftover notification forever.
+     */
+    fun runningEngineClasses(ctx: Context): Set<String> =
+        runCatching {
+            val am = ctx.getSystemService(Context.ACTIVITY_SERVICE)
+                as android.app.ActivityManager
+            @Suppress("DEPRECATION")
+            am.getRunningServices(Int.MAX_VALUE)
+                .map { it.service.className }
+                .filter { it in setOf(
+                    Cyber6VpnService::class.java.name,
+                    XrayVpnService::class.java.name,
+                    MasqueVpnService::class.java.name
+                ) }
+                .toSet()
+        }.getOrDefault(emptySet())
+
+    fun engineServiceRunning(ctx: Context): Boolean =
+        runningEngineClasses(ctx).isNotEmpty()
+
+    /**
+     * v3.0.7: the USER closed the app (recents swipe /
+     * clear-all). User rule: the app never disconnects by
+     * itself, but a user close must not leave the VPN
+     * notification behind — and an FGS notification cannot
+     * be removed while its service runs, so the tunnel
+     * stops too. Pause is the exception: callers check
+     * [paused] first and keep everything.
+     */
+    fun stopAllForTaskRemoval(ctx: Context, source: String) {
+        TaskDiag.log(ctx,
+            "task removal ($source): stopping engines, " +
+                "cancelling notifications")
+        markIntentionalStop(ctx)
+        // Only stop engines that actually run — starting a
+        // dead engine service just to stop it would load its
+        // core for nothing.
+        val running = runningEngineClasses(ctx)
+        TaskDiag.log(ctx, "task removal: running engines=$running")
+        if (Cyber6VpnService::class.java.name in running) runCatching {
+            ctx.startService(Intent(ctx, Cyber6VpnService::class.java)
+                .setAction(Cyber6VpnService.ACTION_STOP))
+        }
+        if (XrayVpnService::class.java.name in running) runCatching {
+            ctx.startService(Intent(ctx, XrayVpnService::class.java)
+                .setAction(XrayVpnService.ACTION_STOP))
+        }
+        if (MasqueVpnService::class.java.name in running) runCatching {
+            ctx.startService(Intent(ctx, MasqueVpnService::class.java)
+                .setAction(MasqueVpnService.ACTION_STOP))
+        }
+        // Share VPN turns off on app close (standing rule).
+        FeatureStore.setShareHttp(ctx, false)
+        FeatureStore.setShareLan(ctx, false)
+        runCatching {
+            ctx.stopService(Intent(ctx, ShareProxyService::class.java))
+        }
+        VpnNotification.cancelAllStale(ctx)
+        VpnNotification.scheduleCleanup(ctx)
+        markDisconnected(ctx)
+    }
 
     fun setKillSwitchActive(ctx: Context, active: Boolean) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
@@ -885,6 +958,11 @@ class AutoConnectService : Service() {
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching {
+            (getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager).cancel(NOTIF_ID)
+        }
         super.onDestroy()
     }
 
@@ -1044,6 +1122,11 @@ class KillSwitchVpnService : VpnService() {
         runCatching { tun?.close() }
         tun = null
         ExternalState.setKillSwitchActive(this, false)
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        runCatching {
+            (getSystemService(Context.NOTIFICATION_SERVICE)
+                as NotificationManager).cancel(NOTIF_ID)
+        }
         super.onDestroy()
     }
 
@@ -1147,6 +1230,40 @@ object TaskDiag {
     }
 }
 
+/**
+ * v3.0.7: pure task-removal decision (JVM-tested).
+ * Stop only when a MainActivity task was SEEN and then
+ * vanished for two consecutive checks while not Paused.
+ *  - Never seen (widget/QS/boot connect): never stop.
+ *  - Task still in recents (background reclaim): present,
+ *    never stop — the v3.0.4 regression cannot return.
+ *  - Paused while task gone: disarm until the task is seen
+ *    again, so Resume from the Pause notification (no task)
+ *    is not instantly stopped.
+ */
+class TaskGoneTracker {
+    private var sawTask = false
+    private var missingChecks = 0
+    private var disarmed = false
+
+    /** True exactly once: the user removed the task. */
+    fun onCheck(taskPresent: Boolean, paused: Boolean): Boolean {
+        if (taskPresent) {
+            sawTask = true
+            missingChecks = 0
+            disarmed = false
+            return false
+        }
+        if (!sawTask || disarmed) return false
+        if (paused) {
+            disarmed = true
+            missingChecks = 0
+            return false
+        }
+        return ++missingChecks >= 2
+    }
+}
+
 object TaskHeartbeat {
     private const val FILE = "task_heartbeat"
     const val STALE_MS = 8_000L
@@ -1183,9 +1300,16 @@ object TaskHeartbeat {
     }
 
     /**
-     * Diagnostic only (user rule 2026-12-13): the app must
-     * never disconnect anything by itself. Task presence is
-     * logged for the Logs page; [onStale] is never invoked.
+     * v3.0.7: task-removal watchdog. The app never
+     * disconnects by itself (user rule) — but when the USER
+     * removes the app task (recents swipe / clear-all) the
+     * VPN notification must not stay behind, which means
+     * the engine stops ([onStale]). Pause is exempt via
+     * [TaskGoneTracker]. MIUI often delivers no
+     * onTaskRemoved to :xray/:masque services, so each
+     * engine polls task presence itself; the guard process
+     * being reclaimed does NOT fire this (task still in
+     * recents = present).
      */
     fun watch(
         ctx: Context, armed: AtomicBoolean, label: String,
@@ -1193,21 +1317,23 @@ object TaskHeartbeat {
     ) {
         val appCtx = ctx.applicationContext
         Thread {
-            var sawMainTask = false
-            var loggedGone = false
+            val tracker = TaskGoneTracker()
+            var loggedSeen = false
             while (armed.get()) {
-                if (mainTaskPresent(appCtx)) {
-                    if (!sawMainTask) {
-                        TaskDiag.log(appCtx,
-                            "watchdog[$label]: main task seen")
-                    }
-                    sawMainTask = true
-                    loggedGone = false
-                } else if (sawMainTask && !loggedGone) {
-                    loggedGone = true
+                val present = mainTaskPresent(appCtx)
+                if (present && !loggedSeen) {
+                    loggedSeen = true
                     TaskDiag.log(appCtx,
-                        "watchdog[$label]: main task gone " +
-                        "(diagnostic only, not stopping)")
+                        "watchdog[$label]: main task seen")
+                }
+                if (tracker.onCheck(
+                        present, ExternalState.paused(appCtx))
+                ) {
+                    TaskDiag.log(appCtx,
+                        "watchdog[$label]: main task removed by " +
+                            "user — stopping engine")
+                    runCatching { onStale() }
+                    break
                 }
                 runCatching { Thread.sleep(2_000L) }
             }
@@ -1247,8 +1373,7 @@ object TaskHeartbeat {
  */
 class TaskGuardService : Service() {
     private val handler = Handler(Looper.getMainLooper())
-    private var sawMainTask = false
-    private var missingChecks = 0
+    private val tracker = TaskGoneTracker()
     private var stopped = false
     // Unique per guard instance/process: a changed session in
     // the heartbeat file tells engines the main process died.
@@ -1258,17 +1383,18 @@ class TaskGuardService : Service() {
         override fun run() {
             if (stopped) return
             TaskHeartbeat.beat(this@TaskGuardService, session)
-            if (mainTaskPresent()) {
-                if (!sawMainTask) {
-                    TaskDiag.log(this@TaskGuardService,
-                        "main task seen")
-                }
-                sawMainTask = true
-                missingChecks = 0
-            } else if (sawMainTask && ++missingChecks == 2) {
-                // Diagnostic only: never auto-disconnect.
-                TaskDiag.log(this@TaskGuardService,
-                    "main task gone (diagnostic only, not stopping)")
+            // v3.0.7: user removed the task (not Paused) ->
+            // stop engines + cancel every stale notification.
+            // Background reclaim keeps the task in recents, so
+            // this cannot fire by itself.
+            if (tracker.onCheck(
+                    mainTaskPresent(),
+                    ExternalState.paused(this@TaskGuardService))
+            ) {
+                ExternalState.stopAllForTaskRemoval(
+                    this@TaskGuardService, "guard poll")
+                stopSelf()
+                return
             }
             handler.postDelayed(this, 2_000L)
         }
@@ -1290,8 +1416,17 @@ class TaskGuardService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Diagnostic only: the app never auto-disconnects.
-        TaskDiag.log(this, "onTaskRemoved (not stopping)")
+        // v3.0.7: the user closed the app. Unless Paused
+        // (Pause notification stays for Resume), stop the
+        // engines and cancel every notification — a leftover
+        // FGS notification on Xiaomi is the bug being fixed.
+        if (ExternalState.paused(this)) {
+            TaskDiag.log(this,
+                "guard onTaskRemoved: paused, keeping notification")
+        } else {
+            ExternalState.stopAllForTaskRemoval(
+                this, "guard onTaskRemoved")
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -1321,5 +1456,43 @@ class TaskGuardService : Service() {
                 ctx.stopService(Intent(ctx, TaskGuardService::class.java))
             }
         }
+    }
+}
+
+/**
+ * v3.0.6 — delayed VPN-notification cleanup (MIUI keeps the
+ * FGS notification after close-all even though the tunnel is
+ * down). Fired by [VpnNotification.scheduleCleanup] alarms;
+ * cancels only while fully disconnected and not Paused, so a
+ * reconnect or Pause in the meantime keeps its notification.
+ * Never disconnects anything.
+ */
+class NotifCleanupReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent?) {
+        val status = ExternalState.statusName(context)
+        val statusLive = status == CoreState.Status.STARTED.name ||
+            status == CoreState.Status.STARTING.name
+        // v3.0.7: persisted status lies after clear-all kills
+        // the processes. A tunnel is live only if an engine
+        // service actually runs.
+        val engineRunning = ExternalState.engineServiceRunning(context)
+        val paused = ExternalState.paused(context)
+        TaskDiag.log(context,
+            "notif cleanup check: status=$status " +
+                "engineRunning=$engineRunning paused=$paused")
+        if (paused) return // Pause keeps its notification.
+        if (statusLive && engineRunning) return // real tunnel.
+        VpnNotification.cancelAllStale(context)
+        if (statusLive && !engineRunning) {
+            // Dead session with a stale STARTED status:
+            // settle widget/QS/notification to disconnected.
+            ExternalState.markDisconnected(context)
+        }
+        TaskDiag.log(context,
+            "notif cleanup: cancelled stale notifications")
+    }
+
+    companion object {
+        const val ACTION = "com.cyber6.client.NOTIF_CLEANUP"
     }
 }

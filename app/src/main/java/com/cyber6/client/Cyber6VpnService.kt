@@ -48,6 +48,9 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
 
     // v1.9.3: notification Pause/Resume + location line.
     @Volatile private var paused = false
+    // v3.0.5: once stopping/destroyed, never re-post the
+    // notification (MIUI kept the re-posted one after close).
+    @Volatile private var notifAlive = false
     @Volatile private var notifLocation: String? = null
     @Volatile private var notifText: String = "Connecting…"
     @Volatile private var notifSpeedLine: String? = null
@@ -63,12 +66,33 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
 
     private val heartbeatArmed = AtomicBoolean(false)
 
-    /** Diagnostic only: never auto-disconnects (user rule). */
+    /**
+     * v3.0.7: user removed the app task -> stop + cancel
+     * notifications (Pause exempt). Never fires by itself:
+     * background reclaim keeps the task in recents.
+     */
     private fun armHeartbeat() {
         TaskGuardService.start(this)
         if (heartbeatArmed.compareAndSet(false, true)) {
-            TaskHeartbeat.watch(this, heartbeatArmed, "sing-box") {}
+            TaskHeartbeat.watch(this, heartbeatArmed, "sing-box") {
+                onTaskGone()
+            }
         }
+    }
+
+    private fun onTaskGone() {
+        if (paused) {
+            TaskDiag.log(this, "sing-box task gone: paused, keeping")
+            return
+        }
+        ExternalState.markIntentionalStop(this)
+        disarmHeartbeat()
+        stopSpeedLoop()
+        notifAlive = false
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnNotification.cancelAllStale(this)
+        runner.stop()
+        ExternalState.markDisconnected(this)
     }
 
     private fun disarmHeartbeat() {
@@ -77,11 +101,13 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
     }
 
     private fun dismissPaused(startId: Int) {
+        notifAlive = false
         disarmHeartbeat()
         paused = false
         ExternalState.setPaused(this, false)
         ExternalState.markDisconnected(this)
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnNotification.cancel(this)
         stopSelf(startId)
     }
 
@@ -113,7 +139,13 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
                 ExternalState.markIntentionalStop(this)
                 disarmHeartbeat()
                 stopSpeedLoop()
-                if (paused) dismissPaused(startId) else runner.stop()
+                if (paused) dismissPaused(startId) else {
+                    notifAlive = false
+                    stopSpeedLoop()
+                    runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+                    VpnNotification.cancel(this)
+                    runner.stop()
+                }
                 return START_NOT_STICKY
             }
             ACTION_PAUSE -> {
@@ -157,9 +189,10 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
     override fun onBind(intent: Intent): IBinder? = super.onBind(intent)
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        // Diagnostic only (user rule 2026-12-13): the app
-        // never auto-disconnects anything by itself.
-        TaskDiag.log(this, "sing-box onTaskRemoved (not stopping)")
+        // v3.0.7: user closed the app — no leftover
+        // notification (Pause exempt).
+        TaskDiag.log(this, "sing-box onTaskRemoved paused=$paused")
+        onTaskGone()
         super.onTaskRemoved(rootIntent)
     }
 
@@ -171,8 +204,13 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
 
     override fun onDestroy() {
         stopSpeedLoop()
-        if (!paused) ExternalState.markDisconnected(this)
-        runCatching { notificationManager().cancel(NOTIFICATION_ID) }
+        if (!paused) {
+            notifAlive = false
+            ExternalState.markDisconnected(this)
+            runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+            runCatching { notificationManager().cancel(NOTIFICATION_ID) }
+            VpnNotification.cancelAllStale(this)
+        }
         runner.onDestroy()
         super.onDestroy()
     }
@@ -245,6 +283,7 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
     }
 
     private fun startForegroundWithNotification(text: String) {
+        notifAlive = true
         val notification = buildNotification(text)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -259,6 +298,7 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
     }
 
     fun updateNotification(text: String) {
+        if (!notifAlive && !paused) return
         notifText = text
         if (text.startsWith("Connected")) startSpeedLoop() else stopSpeedLoop()
         runCatching { notificationManager().notify(NOTIFICATION_ID, buildNotification(text)) }
@@ -275,7 +315,7 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
         speedLoopRunning = true
         val generation = ++speedLoopGeneration
         Thread {
-            while (speedLoopRunning && generation == speedLoopGeneration && !paused &&
+            while (notifAlive && speedLoopRunning && generation == speedLoopGeneration && !paused &&
                 CoreState.status == CoreState.Status.STARTED &&
                 notifText.startsWith("Connected")
             ) {
@@ -285,7 +325,7 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
                     this, snap.downRate, snap.upRate,
                     snap.downTotal, snap.upTotal
                 )
-                if (speedLoopRunning && generation == speedLoopGeneration && !paused &&
+                if (notifAlive && speedLoopRunning && generation == speedLoopGeneration && !paused &&
                     CoreState.status == CoreState.Status.STARTED &&
                     notifText.startsWith("Connected")
                 ) {
