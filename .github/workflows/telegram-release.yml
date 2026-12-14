@@ -81,6 +81,8 @@ jobs:
               if "تغییرات" in line:
                   in_fa = True
                   continue
+              if in_fa and line.strip().lower().startswith("downloads"):
+                  break
               if in_fa and line.strip().startswith("- "):
                   fa_lines.append("• " + line.strip()[2:].strip())
           if fa_lines:
