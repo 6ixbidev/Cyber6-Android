@@ -115,8 +115,13 @@ jobs:
               data=payload,
               headers={"Content-Type": "application/json"},
           )
-          with urllib.request.urlopen(req, timeout=30) as resp:
-              print(resp.status)
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  print(resp.status)
+          except urllib.error.HTTPError as e:
+              print("caption utf16 units:", len(caption.encode("utf-16-le")) // 2)
+              print(e.read().decode(errors="ignore"))
+              raise
       - name: Send release files via local Bot API server
         if: ${{ !inputs.post_only }}
         env:
