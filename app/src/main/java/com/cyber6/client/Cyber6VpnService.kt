@@ -81,6 +81,13 @@ class Cyber6VpnService : VpnService(), PlatformInterface {
     }
 
     private fun onTaskGone() {
+        // v3.1.0: recents clear stops the tunnel only on
+        // Xiaomi; Samsung/other OEMs keep the VPN up.
+        if (!TaskRemovalPolicy.stopOnTaskRemoval()) {
+            TaskDiag.log(this,
+                "sing-box task gone: ignored on this OEM, VPN stays")
+            return
+        }
         if (paused) {
             TaskDiag.log(this, "sing-box task gone: paused, keeping")
             return

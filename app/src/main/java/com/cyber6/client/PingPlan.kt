@@ -265,3 +265,36 @@ object ConnectPingGate {
         return Action.PREEMPT_AND_PROCEED
     }
 }
+
+/**
+ * v3.1.1: what a tap on the hero button means (user report
+ * 2026-12-15: tapping CONNECTING during Smart testing showed
+ * "A ping test is already running" instead of cancelling).
+ *
+ * While a connect flow is still being PREPARED — Smart ping
+ * testing, endpoint/SNI scanning — or dialling (STARTING, or a
+ * flow's CONNECTING stage between attempts), a tap CANCELS the
+ * flow and lands on blue Disconnected. Only a tunnel that is
+ * actually up (STARTED) treats the tap as Disconnect, and a
+ * teardown already in flight (STOPPING) ignores extra taps.
+ */
+object ConnectCancelPolicy {
+    enum class Action { CONNECT, CANCEL_CONNECTING, DISCONNECT, IGNORE }
+
+    fun decide(
+        started: Boolean,
+        starting: Boolean,
+        stopping: Boolean,
+        flowTestingOrScanning: Boolean,
+        flowConnecting: Boolean
+    ): Action = when {
+        // Recovery rescan runs over a live tunnel: the button
+        // reads DISCONNECT there, so the tap disconnects.
+        started -> Action.DISCONNECT
+        flowTestingOrScanning -> Action.CANCEL_CONNECTING
+        flowConnecting -> Action.CANCEL_CONNECTING
+        starting -> Action.CANCEL_CONNECTING
+        stopping -> Action.IGNORE
+        else -> Action.CONNECT
+    }
+}

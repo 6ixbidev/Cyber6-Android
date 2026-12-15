@@ -61,8 +61,8 @@ else
   KS_ALIAS="androiddebugkey"
 fi
 
-VERSION_CODE=161
-VERSION_NAME=3.0.9
+VERSION_CODE=163
+VERSION_NAME=3.1.1
 ABIS="${ABIS:-arm64-v8a}"
 case "$ABIS" in
   "arm64-v8a") APK_NAME="Cyber6-v${VERSION_NAME}-arm64-v8a.apk" ;;
@@ -115,6 +115,27 @@ cp "$OUT/masque-aar/classes.jar" "$MASQUE_JAR"
 # Same go/* strip as libXray (the shared go.Seq in the dex is
 # libbox's; each engine process rebinds it — core/MASQUE.md §5).
 zip -q -d "$MASQUE_JAR" 'go/*' || true
+
+# v3.1.0: strip debug info from the Go cores in RELEASE
+# builds (libbox/libmasque shipped unstripped: ~26 MB of
+# debug data in the arm64 APK). Build output only — the
+# source AARs/.so files are never modified, and no
+# capability is removed (dynamic symbols stay).
+if [ "${RELEASE:-0}" = "1" ]; then
+  LLVM_STRIP="${LLVM_STRIP:-$TOOLCHAIN/ndk-dl/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip}"
+  if [ -x "$LLVM_STRIP" ]; then
+    for abi in $ABIS; do
+      for lib in libbox.so libmasque.so; do
+        f="$OUT/native/lib/$abi/$lib"
+        before=$(stat -c%s "$f")
+        "$LLVM_STRIP" --strip-debug --strip-unneeded "$f"
+        echo "    strip $abi/$lib: $before -> $(stat -c%s "$f") bytes"
+      done
+    done
+  else
+    echo "    WARNING: llvm-strip not found at $LLVM_STRIP — cores unstripped"
+  fi
+fi
 
 echo "==> aapt2 compile + link (generates R.java)"
 sed 's|<manifest xmlns:android="http://schemas.android.com/apk/res/android">|<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.cyber6.client">|' \

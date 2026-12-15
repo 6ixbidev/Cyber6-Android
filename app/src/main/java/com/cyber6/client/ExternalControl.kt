@@ -271,6 +271,14 @@ object ExternalState {
      * [paused] first and keep everything.
      */
     fun stopAllForTaskRemoval(ctx: Context, source: String) {
+        // v3.1.0: Samsung/other OEMs — clearing recents must
+        // not close the app or drop the VPN. Xiaomi only.
+        if (!TaskRemovalPolicy.stopOnTaskRemoval()) {
+            TaskDiag.log(ctx,
+                "task removal ($source): ignored on this OEM " +
+                    "(${Build.MANUFACTURER}/${Build.BRAND}), VPN stays")
+            return
+        }
         TaskDiag.log(ctx,
             "task removal ($source): stopping engines, " +
                 "cancelling notifications")
@@ -1241,6 +1249,29 @@ object TaskDiag {
  *    again, so Resume from the Pause notification (no task)
  *    is not instantly stopped.
  */
+/**
+ * v3.1.0 OEM task-removal policy (user reports 2026-12-15):
+ * the Xiaomi notification fix is user-confirmed — on
+ * Xiaomi/Redmi/POCO (MIUI/HyperOS) removing the task stops
+ * the engines so no FGS notification is left behind. On
+ * Samsung (and everywhere else) clearing recents must NOT
+ * close the app or drop the VPN; only stopping the app
+ * from Active apps / force-stop ends it, which Android
+ * itself enforces. Pure/JVM-tested; real OEM behaviour is
+ * only provable on the phones.
+ */
+object TaskRemovalPolicy {
+    fun stopOnTaskRemoval(manufacturer: String?, brand: String?): Boolean {
+        val m = manufacturer.orEmpty().lowercase()
+        val b = brand.orEmpty().lowercase()
+        return m.contains("xiaomi") || b.contains("xiaomi") ||
+            b.contains("redmi") || b.contains("poco")
+    }
+
+    fun stopOnTaskRemoval(): Boolean =
+        stopOnTaskRemoval(Build.MANUFACTURER, Build.BRAND)
+}
+
 class TaskGoneTracker {
     private var sawTask = false
     private var missingChecks = 0
@@ -1315,6 +1346,13 @@ object TaskHeartbeat {
         ctx: Context, armed: AtomicBoolean, label: String,
         onStale: () -> Unit
     ) {
+        // v3.1.0: no task-removal watchdog off Xiaomi —
+        // recents clear must never stop the tunnel there.
+        if (!TaskRemovalPolicy.stopOnTaskRemoval()) {
+            TaskDiag.log(ctx,
+                "watchdog[$label]: disabled on this OEM")
+            return
+        }
         val appCtx = ctx.applicationContext
         Thread {
             val tracker = TaskGoneTracker()
@@ -1387,7 +1425,8 @@ class TaskGuardService : Service() {
             // stop engines + cancel every stale notification.
             // Background reclaim keeps the task in recents, so
             // this cannot fire by itself.
-            if (tracker.onCheck(
+            if (TaskRemovalPolicy.stopOnTaskRemoval() &&
+                tracker.onCheck(
                     mainTaskPresent(),
                     ExternalState.paused(this@TaskGuardService))
             ) {

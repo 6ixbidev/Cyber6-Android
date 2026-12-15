@@ -80,7 +80,18 @@ object CoreState {
         notifyListeners()
     }
 
+    /** When the user last cancelled/disconnected (0 = never). */
+    fun userStopAtMillis(): Long = userStopAtMillis
+
     fun setStarted(startedAt: Long = System.currentTimeMillis()) {
+        // v3.1.1: a start thread that finishes AFTER the user
+        // cancelled Connecting must not resurrect the tunnel
+        // state. A genuine new attempt clears the user-stop
+        // stamp in setStarting before it can reach STARTED.
+        if (userStopAtMillis > 0L &&
+            System.currentTimeMillis() - userStopAtMillis < 15_000L &&
+            status != Status.STARTING
+        ) return
         status = Status.STARTED
         startedAtMillis = startedAt
         notifyListeners()

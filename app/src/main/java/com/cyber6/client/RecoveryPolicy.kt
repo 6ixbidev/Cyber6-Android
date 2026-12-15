@@ -37,6 +37,58 @@ object RecoveryPolicy {
     const val RECOVERY_SCAN_WINDOW_MS = 30 * 60_000L
     const val RECOVERY_SCAN_COOLDOWN_MS = 5 * 60_000L
 
+    /**
+     * v3.1.0 health pulse (user design): while a WG/MASQUE
+     * tunnel is idle, one tiny in-tunnel HTTPS request proves
+     * the config alive, so a healthy config with no user
+     * download is never failed/rescanned for silence alone.
+     * Only repeated pulse failure lets the existing
+     * AUTO-SCAN / zero-traffic rules (10 s at connect,
+     * 20 s mid-session) act. Low traffic/battery: at most
+     * one small request per interval, only while idle.
+     */
+    const val PULSE_IDLE_TRIGGER_MS = 7_000L
+    const val PULSE_INTERVAL_MS = 15_000L
+    const val PULSE_RETRY_MS = 3_000L
+    const val PULSE_OK_GRACE_MS = 25_000L
+    const val PULSE_MAX_FAILURES = 2
+
+    /**
+     * True when an idle WG/MASQUE tunnel should pulse now:
+     * no meaningful traffic for [PULSE_IDLE_TRIGGER_MS] (so
+     * the first pulse lands before the 10 s connect verdict)
+     * and the interval since the last attempt has passed
+     * (shorter retry after a failure).
+     */
+    fun pulseDue(
+        msSinceTrafficChange: Long,
+        msSinceLastPulseAttempt: Long,
+        consecutiveFailures: Int,
+        pulseInFlight: Boolean
+    ): Boolean {
+        if (pulseInFlight) return false
+        if (msSinceTrafficChange < PULSE_IDLE_TRIGGER_MS) return false
+        val interval = if (consecutiveFailures in 1 until PULSE_MAX_FAILURES) {
+            PULSE_RETRY_MS
+        } else {
+            PULSE_INTERVAL_MS
+        }
+        return msSinceLastPulseAttempt >= interval
+    }
+
+    /**
+     * True when recovery (rescan / failed verdict) may act:
+     * the pulse actually failed [PULSE_MAX_FAILURES] times in
+     * a row. A pulse in flight or a single failure defers
+     * the verdict; a recent successful pulse blocks it.
+     */
+    fun pulseAllowsRecovery(
+        consecutiveFailures: Int,
+        pulseInFlight: Boolean,
+        pulseOkActive: Boolean
+    ): Boolean = !pulseInFlight && !pulseOkActive &&
+        consecutiveFailures >= PULSE_MAX_FAILURES
+
     /** A successful recovery ping keeps the session green this long. */
     const val PING_OK_GRACE_MS = 60_000L
     /** Minimum spacing between recovery config switches. */

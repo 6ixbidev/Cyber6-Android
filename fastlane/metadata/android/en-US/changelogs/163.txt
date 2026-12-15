@@ -1,0 +1,1 @@
+Health pulse for WireGuard/MASQUE, smarter Smart Connect in batches of 20, switch to next config by ping rank, tap to cancel while Connecting or Scanning, smaller arm64 APK.

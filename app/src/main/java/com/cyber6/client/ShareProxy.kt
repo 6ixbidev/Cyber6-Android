@@ -71,6 +71,12 @@ class ShareProxyService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        // v3.1.0: recents clear is not an app close off
+        // Xiaomi — Share VPN stays up there too.
+        if (!TaskRemovalPolicy.stopOnTaskRemoval()) {
+            super.onTaskRemoved(rootIntent)
+            return
+        }
         FeatureStore.setShareHttp(this, false)
         FeatureStore.setShareLan(this, false)
         stopServers()

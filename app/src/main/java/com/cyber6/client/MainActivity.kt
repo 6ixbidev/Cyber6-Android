@@ -431,6 +431,11 @@ class MainActivity : Activity() {
     private var smartIndex = -1
     private var smartAttemptToken = 0
     private var smartBudgetRunnable: Runnable? = null
+    // v3.1.0 Smart batches: ranked group, current batch and
+    // the visible testing detail (tap cancels the flow).
+    private var smartBatches: List<List<Profile>> = emptyList()
+    private var smartBatchIndex = 0
+    private var smartStatusDetail = ""
 
     private var prevCoreStatus = CoreState.Status.STOPPED
     // v1.3.3: the session key the post-connect ping last fired
@@ -477,6 +482,12 @@ class MainActivity : Activity() {
     private var scanValidationRetrying = false
     // v3.0.7: meaningful-traffic baselines (keepalive bytes
     // must not reset the idle clocks) + network-change rescan.
+    // v3.1.0 WG/MASQUE health pulse state.
+    private var pulseSessionKey = ""
+    private var pulseInFlight = false
+    private var pulseLastAttemptAt = 0L
+    private var pulseFailures = 0
+    private var pulseOkUntil = 0L
     private var meaningfulDownBaseline = -1L
     private var meaningfulUpBaseline = -1L
     private var networkChangeAt = 0L
@@ -539,6 +550,11 @@ class MainActivity : Activity() {
             lastDownloadChangeAt = now
             lastTrafficChangeAt = now
             downloadStalled = false
+            pulseSessionKey = key
+            pulseInFlight = false
+            pulseLastAttemptAt = 0L
+            pulseFailures = 0
+            pulseOkUntil = 0L
             return
         }
         // v3.0.7: only meaningful movement (>= 1 KB since the
@@ -563,6 +579,7 @@ class MainActivity : Activity() {
         if (downMoved || upMoved) {
             if (upMoved) meaningfulUpBaseline = snap.upTotal
             lastTrafficChangeAt = now
+            pulseFailures = 0
             // Traffic moves on the new network: the tunnel is
             // alive, never rescan/switch a working config.
             if (networkChangeAt > 0L &&
@@ -608,6 +625,11 @@ class MainActivity : Activity() {
                 isScannerProfile(liveNow),
                 healthFailReason
             )
+        ) return true
+        // v3.1.0: a successful WG/MASQUE health pulse proved
+        // the config alive — idle silence is not a failure.
+        if (pulseSessionKey == downloadSessionKey &&
+            System.currentTimeMillis() < pulseOkUntil
         ) return true
         // A successful recovery ping proved the config alive:
         // stay green for its grace window even while idle.
@@ -706,6 +728,33 @@ class MainActivity : Activity() {
         // WireGuard / MASQUE re-scan recovery (v3.0.5 rules):
         // only AUTO-SCAN on, both cards zero/unmoved, 10 s at
         // connect / 20 s mid-session.
+        // v3.1.0 health pulse: custom routing can divert or
+        // block our own probe, so (like ONLY_SELECTED above)
+        // idle silence is not judged at all there.
+        if (FeatureStore.customRouting(this).hasActiveRules) return
+        if (pulseSessionKey != downloadSessionKey) {
+            pulseSessionKey = downloadSessionKey
+            pulseInFlight = false
+            pulseLastAttemptAt = 0L
+            pulseFailures = 0
+            pulseOkUntil = 0L
+        }
+        val pulseOkActive = now < pulseOkUntil
+        if (pulseOkActive) {
+            if (healthFailReason.isNotEmpty() || healthChecking) {
+                clearHealthState(); refresh()
+            }
+            return
+        }
+        if (RecoveryPolicy.pulseDue(
+                msSinceTrafficChange = now - lastTrafficChangeAt,
+                msSinceLastPulseAttempt =
+                    if (pulseLastAttemptAt == 0L) Long.MAX_VALUE
+                    else now - pulseLastAttemptAt,
+                consecutiveFailures = pulseFailures,
+                pulseInFlight = pulseInFlight
+            ) && hasUnderlyingInternet()
+        ) startHealthPulse(live)
         val hadRealTraffic = snap.downTotal + snap.upTotal >=
             MIN_DOWNLOAD_BYTES
         // v3.0.7: a network/operator change under the live
@@ -727,6 +776,23 @@ class MainActivity : Activity() {
             if (healthFailReason.isNotEmpty() || healthChecking) {
                 clearHealthState(); refresh()
             }
+            return
+        }
+        if (!hasUnderlyingInternet()) {
+            healthChecking = true
+            healthFailReason = "no_internet"
+            healthRetryAt = now + RecoveryPolicy.RETRY_COUNTDOWN_MS
+            refresh()
+            return
+        }
+        // v3.1.0: silence alone never fails/rescans. Only a
+        // repeatedly unanswered pulse lets recovery act; a
+        // pulse in flight (or not yet failed twice) defers
+        // the verdict, forcing a pulse now if none is due.
+        if (!RecoveryPolicy.pulseAllowsRecovery(
+                pulseFailures, pulseInFlight, now < pulseOkUntil)
+        ) {
+            if (!pulseInFlight) startHealthPulse(live)
             return
         }
         if (!FeatureStore.autoScan(this)) {
@@ -779,6 +845,62 @@ class MainActivity : Activity() {
         networkChangeAt = 0L
         clearHealthState()
         beginRecoveryAutoScan(live)
+    }
+
+    /**
+     * v3.1.0 health pulse: one tiny HTTPS generate_204 request
+     * through the live WG/MASQUE tunnel (our own traffic rides
+     * it outside the ONLY_SELECTED / custom-routing
+     * exemptions). Success proves the config alive and keeps
+     * the session green while the user downloads nothing;
+     * only repeated failure lets recovery act. At most one
+     * small request per interval, only while idle.
+     */
+    private fun startHealthPulse(live: Profile) {
+        if (pulseInFlight || !connected) return
+        val key = downloadSessionKey
+        pulseInFlight = true
+        pulseLastAttemptAt = System.currentTimeMillis()
+        Thread {
+            var conn: HttpURLConnection? = null
+            val ok = try {
+                conn = URL("https://cp.cloudflare.com/generate_204")
+                    .openConnection() as HttpURLConnection
+                conn.connectTimeout = 2_000
+                conn.readTimeout = 2_000
+                conn.instanceFollowRedirects = false
+                conn.setRequestProperty("User-Agent", "Cyber6 pulse")
+                conn.responseCode == 204
+            } catch (_: Exception) {
+                false
+            } finally {
+                conn?.disconnect()
+            }
+            handler.post {
+                if (pulseSessionKey != key) return@post
+                pulseInFlight = false
+                if (!connected || downloadSessionKey != key) return@post
+                if (ok) {
+                    pulseFailures = 0
+                    pulseOkUntil = System.currentTimeMillis() +
+                        RecoveryPolicy.PULSE_OK_GRACE_MS
+                    // Alive on the current network: no rescan.
+                    if (networkChangeSessionKey == key) {
+                        networkChangeAt = 0L
+                    }
+                    clearHealthState()
+                    refresh()
+                } else {
+                    pulseFailures++
+                    TaskDiag.log(this,
+                        "health pulse failed x$pulseFailures " +
+                            "(${live.badge})")
+                    // Verdict may now allow recovery; re-check
+                    // immediately instead of waiting a tick.
+                    checkRecoveryWatchdog()
+                }
+            }
+        }.start()
     }
 
     /** Manual Retry button (v3.0.5): act now, skip countdown. */
@@ -868,7 +990,7 @@ class MainActivity : Activity() {
             recoverySwitchAt = now
             // Exclude the current config: Smart Connect picks
             // the best OTHER config in the group.
-            smartSwitchFromNotification(excludeCurrent = true)
+            smartSwitchFromNotification(excludeCurrent = true, nextRank = false)
         }
         if (CoreState.engine == CoreEngine.SINGBOX) {
             measureLiveSingbox(live, pingKey) { done(it) }
@@ -1266,6 +1388,27 @@ class MainActivity : Activity() {
             xrayAttemptAcked = true
         }
         val singboxLive = CoreState.engine == CoreEngine.SINGBOX && CoreState.isActive
+        // v3.1.1: a STARTING/STARTED report that lands after
+        // the user cancelled Connecting belongs to the dead
+        // attempt — never resurrect it. A genuine new attempt
+        // clears the user-stop stamp in setStarting first.
+        val userStopAt = CoreState.userStopAtMillis()
+        if ((state.status == XrayBridge.ST_STARTING ||
+                state.status == XrayBridge.ST_STARTED) &&
+            userStopAt > 0L &&
+            System.currentTimeMillis() - userStopAt < 15_000L &&
+            CoreState.status != CoreState.Status.STARTING
+        ) {
+            if (state.status == XrayBridge.ST_STARTED) {
+                // The tunnel came up after the cancel: stop it
+                // again so no half-open tunnel is left behind.
+                startService(
+                    Intent(this, XrayVpnService::class.java)
+                        .setAction(XrayVpnService.ACTION_STOP)
+                )
+            }
+            return
+        }
         when (state.status) {
             XrayBridge.ST_STARTING -> {
                 if (!singboxLive && !(CoreState.status ==
@@ -1399,6 +1542,22 @@ class MainActivity : Activity() {
         val masqueErrorSticky = CoreState.engine == CoreEngine.MASQUE &&
             CoreState.status == CoreState.Status.ERROR
         val otherLive = CoreState.isActive && CoreState.engine != CoreEngine.MASQUE
+        // v3.1.1: same cancelled-attempt guard as Xray above.
+        val userStopAt = CoreState.userStopAtMillis()
+        if ((state.status == MasqueBridge.ST_STARTING ||
+                state.status == MasqueBridge.ST_STARTED) &&
+            userStopAt > 0L &&
+            System.currentTimeMillis() - userStopAt < 15_000L &&
+            CoreState.status != CoreState.Status.STARTING
+        ) {
+            if (state.status == MasqueBridge.ST_STARTED) {
+                startService(
+                    Intent(this, MasqueVpnService::class.java)
+                        .setAction(MasqueVpnService.ACTION_STOP)
+                )
+            }
+            return
+        }
         when (state.status) {
             MasqueBridge.ST_STARTING -> {
                 if (!otherLive && !masqueErrorSticky &&
@@ -4007,7 +4166,9 @@ class MainActivity : Activity() {
             connectBtn.label = S.connectingWord
             connectBtn.contentDescription = S.smartTesting
             statusTitle.text = S.smartTesting
-            statusSub.text = heroSel()?.name ?: ""
+            statusSub.text = smartStatusDetail.ifEmpty {
+                heroSel()?.name ?: ""
+            }
         }
         retryBtn.visibility =
             if (connected && (healthFailReason.isNotEmpty() || healthChecking))
@@ -4301,6 +4462,11 @@ class MainActivity : Activity() {
         lastTrafficChangeAt = nowMs
         lastDownloadChangeAt = nowMs
         recoveryPingOkUntil = 0L
+        // v3.1.0: pulse verdicts from the old network do not
+        // carry over; a fresh pulse decides on the new one.
+        pulseOkUntil = 0L
+        pulseFailures = 0
+        pulseLastAttemptAt = 0L
         val isWgMasque = sel.badge in WG_BADGES ||
             sel.badge == MasqueProfile.BADGE
         if (isWgMasque && isScannerProfile(sel) &&
@@ -5496,11 +5662,31 @@ class MainActivity : Activity() {
      */
     private fun runPingTest(
         requested: List<Profile>,
+        busyRetries: Int = 0,
         onComplete: ((Map<Long, PingOutcome>) -> Unit)? = null
     ) {
         if (PingTester.isRunning || XrayPing.isRunning) {
+            if (onComplete != null) {
+                // v3.1.1: Smart Connect's own test must never
+                // refuse with "A ping test is already running"
+                // (field screenshot 2026-12-15) — the busy run
+                // is the one just cancelled/preempted, winding
+                // down. Wait for the engines to go idle, then
+                // test; if the user cancelled Smart meanwhile,
+                // drop out silently. Bounded (~30 s) so a wedged
+                // engine still resolves the flow honestly.
+                if (smartPhase != SmartPhase.TESTING) return
+                if (busyRetries >= 100) {
+                    onComplete(emptyMap())
+                    return
+                }
+                handler.postDelayed(
+                    { runPingTest(requested, busyRetries + 1, onComplete) },
+                    300L
+                )
+                return
+            }
             toast("A ping test is already running")
-            onComplete?.invoke(emptyMap())
             return
         }
         // v0.9.4: defence in depth — only V2Ray-family profiles are
@@ -6099,8 +6285,22 @@ class MainActivity : Activity() {
         return if (host.isNotEmpty() && port in 1..65535) ScanCandidate(host, port) else null
     }
 
-    private fun startAutoScanWave(sel: Profile, wave: Int) {
+    private fun startAutoScanWave(sel: Profile, wave: Int, busyRetries: Int = 0) {
         if (autoScanPhase != AutoScanPhase.SCANNING || sel.id != autoScanProfileId) return
+        // v3.1.1: reconnecting right after cancelling a scan —
+        // the old ScanTester run is still winding down. Wait
+        // for it instead of eating its "Another scan is
+        // already running" refusal as an empty wave.
+        if (sel.badge != "MASQUE" && ScanTester.isRunning) {
+            if (busyRetries >= 100) {
+                finishAutoScan()
+                return
+            }
+            handler.postDelayed(
+                { startAutoScanWave(sel, wave, busyRetries + 1) }, 300L
+            )
+            return
+        }
         autoScanWave = wave
         autoScanRetesting = false
         autoScanEarlyStop = false
@@ -6268,7 +6468,18 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun startAutoScanRetest(sel: Profile) {
+    private fun startAutoScanRetest(sel: Profile, busyRetries: Int = 0) {
+        if (autoScanPhase != AutoScanPhase.SCANNING || sel.id != autoScanProfileId) return
+        if (sel.badge != "MASQUE" && ScanTester.isRunning) {
+            if (busyRetries >= 100) {
+                finishAutoScan()
+                return
+            }
+            handler.postDelayed(
+                { startAutoScanRetest(sel, busyRetries + 1) }, 300L
+            )
+            return
+        }
         val top = synchronized(autoScanHitsByCandidate) {
             autoScanHitsByCandidate.values.sortedBy { it.scoreMs }.take(3)
         }
@@ -6723,20 +6934,6 @@ class MainActivity : Activity() {
         unregisterMasqueProbeReceiver()
     }
 
-    /** User tapped the hero mid-scan: cancel the flow, stay stopped. */
-    private fun cancelAutoScanFlow() {
-        recoveryScanning = false
-        scanFailed = false
-        CoreState.markUserStop()
-        if (autoScanPhase == AutoScanPhase.SCANNING) {
-            val sel = profiles.firstOrNull { it.id == autoScanProfileId }
-            if (sel?.badge == "MASQUE") cancelMasqueAutoProbe()
-            else if (sel != null) ScanTester.cancel()
-        }
-        endAutoScanFlow()
-        refresh()
-    }
-
     /** v1.9.0: hero feature-card tap (disconnected only). */
     private fun toggleHeroFeature() {
         if (currentPage == 0) {
@@ -6750,55 +6947,157 @@ class MainActivity : Activity() {
         refresh()
     }
 
-    private fun beginSmartConnect(sel: Profile, excludeCurrent: Boolean = false) {
+    /**
+     * v3.1.0 Smart Connect (user design): if no config in the
+     * group has a stored ping, test the WHOLE group once;
+     * then sort by stored ping and re-test in batches of 20,
+     * connecting the fastest responder of the first batch
+     * that answers (next batch when none answers). Stored
+     * pings present = no initial full test. Manual Switch
+     * ([nextRank]) instead goes to the next config in ping
+     * rank after the current one. Testing status is visible
+     * and a tap cancels (toggleConnect).
+     */
+    private fun beginSmartConnect(
+        sel: Profile,
+        excludeCurrent: Boolean = false,
+        nextRank: Boolean = false
+    ) {
         val group = v2rayProfiles().filter { it.group == sel.group }
-        val candidates = SmartConnectPolicy.candidates(sel, group)
-            .filter {
-                !excludeCurrent || (it.id != sel.id &&
-                    it.raw.substringBefore('#').trim() !=
-                        sel.raw.substringBefore('#').trim())
-            }
-        if (candidates.isEmpty()) {
+        if (group.isEmpty()) {
             toast(S.smartNoneNote)
             refresh()
             return
         }
-        if (candidates.size == 1 && !excludeCurrent) {
+        if (group.size == 1 && !excludeCurrent && !nextRank) {
             startConnect(sel)
             return
         }
         smartPhase = SmartPhase.TESTING
-        smartCandidates = candidates
+        smartCandidates = emptyList()
+        smartBatches = emptyList()
+        smartBatchIndex = 0
         smartIndex = -1
+        // Eligible set for best-pick flows; Switch ranks the
+        // whole group so the current config has a rank.
+        val eligible = if (excludeCurrent) group.filter {
+            it.id != sel.id &&
+                SmartConnectPolicy.identityKey(it) !=
+                    SmartConnectPolicy.identityKey(sel)
+        } else group
+        if (eligible.isEmpty()) {
+            // Nothing else in the group: reconnect the current
+            // config rather than staying disconnected.
+            endSmartFlow()
+            startConnect(sel)
+            return
+        }
+        val rankSet = if (nextRank) group else eligible
+        if (SmartConnectPolicy.needsInitialFullTest(rankSet)) {
+            smartStatusDetail = S.smartTestingAll(rankSet.size)
+            refresh()
+            // No 15 s budget on the one-time full test:
+            // accuracy first (user rule); tap cancels.
+            runPingTest(rankSet) { _ ->
+                if (smartPhase != SmartPhase.TESTING) return@runPingTest
+                val fresh = profiles.filter { p ->
+                    rankSet.any { it.id == p.id }
+                }
+                if (nextRank) {
+                    connectSmartSwitchOrder(sel, fresh)
+                } else {
+                    val freshEligible = fresh.filter { p ->
+                        eligible.any { it.id == p.id }
+                    }
+                    beginSmartBatches(sel, freshEligible, excludeCurrent)
+                }
+            }
+            return
+        }
+        if (nextRank) {
+            connectSmartSwitchOrder(sel, group)
+        } else {
+            beginSmartBatches(sel, eligible, excludeCurrent)
+        }
+    }
+
+    /** Re-test ranked batches of 20 until one answers. */
+    private fun beginSmartBatches(
+        sel: Profile,
+        eligible: List<Profile>,
+        excludeCurrent: Boolean
+    ) {
+        smartBatches = SmartConnectPolicy.batches(eligible)
+        smartBatchIndex = 0
+        if (smartBatches.isEmpty()) {
+            endSmartFlow()
+            startConnect(sel)
+            return
+        }
+        runSmartBatch(sel, excludeCurrent)
+    }
+
+    private fun runSmartBatch(sel: Profile, excludeCurrent: Boolean) {
+        val batch = smartBatches.getOrNull(smartBatchIndex)
+        if (batch == null) {
+            // No batch answered: fall back to the selected
+            // config (or the best-ranked other config when the
+            // current one is excluded, e.g. recovery switch).
+            toast(S.smartNoneNote)
+            smartPhase = SmartPhase.CONNECTING
+            smartCandidates = listOf(
+                if (excludeCurrent) {
+                    smartBatches.first().first()
+                } else sel
+            )
+            smartIndex = 0
+            attemptSmartCandidate()
+            return
+        }
+        smartPhase = SmartPhase.TESTING
+        smartStatusDetail =
+            S.smartTestingBatch(smartBatchIndex + 1, smartBatches.size)
         refresh()
-        // Budget cap: cancel the test and rank what answered.
+        // Budget cap per batch: cancel and rank what answered.
         val budget = Runnable {
             if (smartPhase != SmartPhase.TESTING) return@Runnable
+            // Cancel-caused failures are skipped, never stored
+            // as a fabricated -2 ping.
+            manualPingTestCancelled = true
             if (PingTester.isRunning) PingTester.cancel()
             if (XrayPing.isRunning) XrayPing.cancel(this)
         }
         smartBudgetRunnable = budget
         handler.postDelayed(budget, SmartConnectPolicy.BUDGET_MS)
-        runPingTest(candidates) { outcomes ->
-            onSmartPingDone(candidates, outcomes)
+        runPingTest(batch) { outcomes ->
+            if (smartPhase != SmartPhase.TESTING) return@runPingTest
+            smartBudgetRunnable?.let { handler.removeCallbacks(it) }
+            smartBudgetRunnable = null
+            val ranked = SmartConnectPolicy.ranked(batch, outcomes)
+                .distinctBy { SmartConnectPolicy.identityKey(it) }
+            if (ranked.isEmpty()) {
+                smartBatchIndex++
+                runSmartBatch(sel, excludeCurrent)
+                return@runPingTest
+            }
+            smartPhase = SmartPhase.CONNECTING
+            smartCandidates = ranked
+            smartIndex = 0
+            attemptSmartCandidate()
         }
     }
 
-    private fun onSmartPingDone(
-        candidates: List<Profile>,
-        outcomes: Map<Long, PingOutcome>
-    ) {
-        if (smartPhase != SmartPhase.TESTING) return
-        smartBudgetRunnable?.let { handler.removeCallbacks(it) }
-        smartBudgetRunnable = null
-        val ranked = SmartConnectPolicy.ranked(candidates, outcomes)
-        smartPhase = SmartPhase.CONNECTING
-        if (ranked.isEmpty()) {
+    /** Switch: dial the next ping rank (fallback down the order). */
+    private fun connectSmartSwitchOrder(sel: Profile, group: List<Profile>) {
+        val order = SmartConnectPolicy.switchOrder(sel, group)
+        if (order.isEmpty()) {
             toast(S.smartNoneNote)
-            smartCandidates = listOf(candidates.first())
-        } else {
-            smartCandidates = ranked
+            endSmartFlow()
+            startConnect(sel)
+            return
         }
+        smartPhase = SmartPhase.CONNECTING
+        smartCandidates = order
         smartIndex = 0
         attemptSmartCandidate()
     }
@@ -6863,18 +7162,11 @@ class MainActivity : Activity() {
         smartBudgetRunnable = null
         smartPhase = SmartPhase.IDLE
         smartCandidates = emptyList()
+        smartBatches = emptyList()
+        smartBatchIndex = 0
+        smartStatusDetail = ""
         smartIndex = -1
         smartAttemptToken++
-    }
-
-    private fun cancelSmartFlow() {
-        CoreState.markUserStop()
-        if (smartPhase == SmartPhase.TESTING) {
-            if (PingTester.isRunning) PingTester.cancel()
-            if (XrayPing.isRunning) XrayPing.cancel(this)
-        }
-        endSmartFlow()
-        refresh()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -6948,7 +7240,12 @@ class MainActivity : Activity() {
         handler.post { smartSwitchFromNotification() }
     }
 
-    internal fun smartSwitchFromNotification(excludeCurrent: Boolean = true) {
+    internal fun smartSwitchFromNotification(
+        excludeCurrent: Boolean = true,
+        // v3.1.0: manual Switch with Smart on goes to the
+        // next ping rank; recovery re-pick stays best-other.
+        nextRank: Boolean = FeatureStore.smartConnect(this)
+    ) {
         val sel = profiles.firstOrNull { it.id == CoreState.profileId }
             ?: heroSel() ?: return
         val v2ray = sel.badge !in WG_BADGES && sel.badge != MasqueProfile.BADGE
@@ -6978,54 +7275,128 @@ class MainActivity : Activity() {
                     handler.postDelayed(this, 400)
                     return
                 }
-                if (v2ray) beginSmartConnect(sel, excludeCurrent) else toggleConnect()
+                if (v2ray) {
+                    beginSmartConnect(sel, excludeCurrent, nextRank)
+                } else toggleConnect()
             }
         }
         handler.postDelayed(poll, 400)
     }
 
+    /**
+     * v3.1.1: tap-to-cancel, cleanly. While Smart is testing,
+     * WireGuard/MASQUE is scanning, or any engine is still
+     * Connecting, a tap on the hero button cancels the whole
+     * flow and lands on blue Disconnected — never a red
+     * failure, never a "ping test is already running" toast.
+     * Testers/probes are stopped, no half-open tunnel is left
+     * behind, and the next Connect starts from a clean slate.
+     */
+    private fun cancelConnectingFlow() {
+        val wasStarted = CoreState.status == CoreState.Status.STARTED
+        val wasActive = CoreState.isActive
+        val engine = CoreState.engine
+        // Stop the preparation work first, while the phases
+        // still say what is running.
+        if (smartPhase == SmartPhase.TESTING ||
+            (!wasStarted && (PingTester.isRunning || XrayPing.isRunning))
+        ) {
+            // Cancel-caused probe failures are skipped, never
+            // stored as a fabricated -2 ping or shown as errors.
+            manualPingTestCancelled = true
+            val appCtx = applicationContext
+            Thread {
+                if (PingTester.isRunning) PingTester.cancel()
+                if (XrayPing.isRunning) XrayPing.cancel(appCtx)
+            }.start()
+        }
+        if (autoScanPhase == AutoScanPhase.SCANNING) {
+            val sel = profiles.firstOrNull { it.id == autoScanProfileId }
+            if (sel?.badge == "MASQUE") cancelMasqueAutoProbe()
+            else ScanTester.cancel()
+        }
+        // A pending VPN-consent result must not start the
+        // tunnel the user just cancelled.
+        pendingStart = false
+        recoveryScanning = false
+        scanFailed = false
+        // Ends both flows: late scan/ping/connect callbacks
+        // check their phase/token and drop out, so nothing
+        // retries or reconnects behind the user's back.
+        endAutoScanFlow()
+        endSmartFlow()
+        stopMasqueWatchdog()
+        stopXrayWatchdog()
+        clearPersistedMasqueAttempt()
+        clearPersistedXrayAttempt()
+        masqueAttemptAt = 0L
+        xrayAttemptAt = 0L
+        CoreState.markUserStop()
+        if (wasActive) {
+            // Stop whichever engine hosts the attempt — the
+            // other engine is never started over it.
+            when (engine) {
+                CoreEngine.XRAY -> startService(
+                    Intent(this, XrayVpnService::class.java)
+                        .setAction(XrayVpnService.ACTION_STOP)
+                )
+                CoreEngine.MASQUE -> startService(
+                    Intent(this, MasqueVpnService::class.java)
+                        .setAction(MasqueVpnService.ACTION_STOP)
+                )
+                else -> startService(
+                    Intent(this, Cyber6VpnService::class.java)
+                        .setAction(Cyber6VpnService.ACTION_STOP)
+                )
+            }
+        }
+        if (!wasStarted) {
+            // The tunnel never came up: blue Disconnected NOW,
+            // not after the engine finishes tearing down. Late
+            // STARTING/STARTED reports from the cancelled
+            // attempt are ignored (applyXray/MasqueState +
+            // CoreState.setStarted user-stop guards), and the
+            // notification/widget follow the stopped state.
+            CoreState.setStopped()
+            VpnNotification.cancel(this)
+            ExternalState.onCoreStateChanged(this)
+        }
+        refresh()
+    }
+
     private fun toggleConnect(exactProfile: Profile? = null) {
         scanFailed = false
-        when (CoreState.status) {
-            CoreState.Status.STARTING, CoreState.Status.STARTED, CoreState.Status.STOPPING -> {
-                CoreState.markUserStop()
-                // v1.2: a user disconnect also ends any auto-scan
-                // flow, so a late ERROR from the teardown can
-                // never trigger a retry.
-                endAutoScanFlow()
-                endSmartFlow()
-                // Stop whichever engine hosts the live tunnel —
-                // the other engine is never started over it.
-                when (CoreState.engine) {
-                    CoreEngine.XRAY -> startService(
-                        Intent(this, XrayVpnService::class.java)
-                            .setAction(XrayVpnService.ACTION_STOP)
-                    )
-                    CoreEngine.MASQUE -> startService(
-                        Intent(this, MasqueVpnService::class.java)
-                            .setAction(MasqueVpnService.ACTION_STOP)
-                    )
-                    else -> startService(
-                        Intent(this, Cyber6VpnService::class.java)
-                            .setAction(Cyber6VpnService.ACTION_STOP)
-                    )
-                }
+        // v3.1.1: ONE decision for what this tap means, made
+        // BEFORE any connect work can start a competing ping
+        // test or scan (the old order let a tap during Smart
+        // testing fall through to a fresh connect attempt,
+        // which then refused with "A ping test is already
+        // running" instead of cancelling).
+        when (ConnectCancelPolicy.decide(
+            started = CoreState.status == CoreState.Status.STARTED,
+            starting = CoreState.status == CoreState.Status.STARTING,
+            stopping = CoreState.status == CoreState.Status.STOPPING,
+            flowTestingOrScanning =
+                smartPhase == SmartPhase.TESTING ||
+                    autoScanPhase == AutoScanPhase.SCANNING,
+            flowConnecting =
+                smartPhase == SmartPhase.CONNECTING ||
+                    autoScanPhase == AutoScanPhase.CONNECTING ||
+                    autoScanPhase == AutoScanPhase.DIRECT ||
+                    autoScanPhase == AutoScanPhase.STOPPING_FOR_SCAN
+        )) {
+            ConnectCancelPolicy.Action.CANCEL_CONNECTING -> {
+                cancelConnectingFlow()
                 return
             }
-            else -> Unit
-        }
-        // v1.2: a tap while an auto-scan flow is between attempts
-        // (CoreState momentarily STOPPED/ERROR) cancels the flow
-        // instead of starting a competing connect.
-        if (autoScanPhase != AutoScanPhase.IDLE) {
-            cancelAutoScanFlow()
-            return
-        }
-        // v1.9.0: a tap while Smart Connect is testing (or
-        // between fallback attempts) cancels it.
-        if (smartPhase != SmartPhase.IDLE) {
-            cancelSmartFlow()
-            return
+            ConnectCancelPolicy.Action.DISCONNECT -> {
+                // Live tunnel (incl. recovery rescan over it):
+                // stop testers/flows too, then disconnect.
+                cancelConnectingFlow()
+                return
+            }
+            ConnectCancelPolicy.Action.IGNORE -> return
+            ConnectCancelPolicy.Action.CONNECT -> Unit
         }
         // v0.9.4: Connect dials the ACTIVE family's selection.
         val sel = exactProfile ?: heroSel()
@@ -7070,10 +7441,10 @@ class MainActivity : Activity() {
         if (manualExact) manualExactProfileId = -1L
         if (exactProfile == null && !manualExact && currentPage == 0 &&
             FeatureStore.smartConnect(this)) {
-            if (PingTester.isRunning) {
-                toast(S.pingRunningWait)
-                return
-            }
+            // v3.1.1: a ping run still winding down from a
+            // cancel/preempt no longer refuses the connect
+            // with a toast — runPingTest waits for the engines
+            // to go idle and then tests (see its busy branch).
             beginSmartConnect(sel)
             return
         }

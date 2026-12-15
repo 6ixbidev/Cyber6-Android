@@ -590,6 +590,12 @@ object S {
     val smartRetryNote get() =
         t("Connect failed — trying the next fastest config…",
           "اتصال ناموفق بود — تلاش با کانفیگ سریع بعدی…")
+    fun smartTestingAll(count: Int) =
+        t("Testing all $count configs first — tap to cancel",
+          "اول هر $count کانفیگ تست می‌شن — برای لغو لمس کن")
+    fun smartTestingBatch(batch: Int, batches: Int) =
+        t("Testing batch $batch of $batches — tap to cancel",
+          "تست دسته $batch از $batches — برای لغو لمس کن")
     val autoScanSub get() =
         t("Fresh scan every 24 hours; otherwise connects directly and scans only on failure",
           "هر ۲۴ ساعت اسکن تازه؛ در بقیه اتصال‌ها مستقیم و فقط هنگام خطا اسکن می‌شود")
