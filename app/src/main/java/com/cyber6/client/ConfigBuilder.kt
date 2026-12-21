@@ -1562,7 +1562,11 @@ object ConfigBuilder {
                 ?.filter { it.isNotEmpty() }?.takeIf { it.isNotEmpty() }
                 ?: listOf("0.0.0.0/0")
             po["allowed_ips"] = jArr(*allowed.toTypedArray())
-            peer["persistentkeepalive"]?.toIntOrNull()?.let { po["persistent_keepalive_interval"] = it }
+            // v3.2.0: default keepalive so the NAT mapping (and
+            // the tunnel) survives screen-off/Doze; an explicit
+            // profile value (including 0) still wins.
+            po["persistent_keepalive_interval"] =
+                peer["persistentkeepalive"]?.toIntOrNull() ?: 25
             peerArr.add(po)
         }
         ep["peers"] = peerArr

@@ -230,10 +230,10 @@ object ScanHistory {
 /** Shared wave policy for manual and connect-time adaptive scans. */
 object AdaptiveScanPolicy {
     const val MANUAL_BUDGET_MS = 90_000L
-    const val AUTO_BUDGET_MS = 30_000L
+    const val AUTO_BUDGET_MS = 60_000L
     const val TARGET_RESPONDERS = 3
     const val MANUAL_EARLY_STOP_RESPONDERS = 10
-    const val AUTO_EARLY_STOP_RESPONDERS = 5
+    const val AUTO_EARLY_STOP_RESPONDERS = 8
     const val MAX_WAVES = 3
 
     fun shouldRunNextWave(
@@ -261,22 +261,24 @@ object AdaptiveScanPolicy {
         }
     }
 
+    // v3.2.0: auto scan gets manual-sized waves; the old
+    // 48/72 cap + 30 s budget made auto-scan miss endpoints
+    // the manual scanner found (field report).
     fun autoWaveCount(wave: Int): Int = when (wave) {
         1 -> 48
-        else -> 72
+        2 -> 96
+        else -> 144
     }
 
     fun wireGuardTimeoutMs(wave: Int, auto: Boolean): Int = when {
         wave <= 1 -> 3_000
         wave == 2 -> 4_000
-        auto -> 4_000
         else -> 5_000
     }
 
     fun masqueTimeoutSec(wave: Int, auto: Boolean): Int = when {
         wave <= 1 -> 4
         wave == 2 -> 5
-        auto -> 5
         else -> 6
     }
 

@@ -645,6 +645,11 @@ object S {
     val copyLink get() = t("Copy link", "کپی لینک")
     val copyConfig get() = t("Copy config", "کپی کانفیگ")
     val showQr get() = t("Show QR code", "نمایش QR")
+    val shareLink get() = t("Share link", "اشتراک‌گذاری لینک")
+    val copyShareLink get() = t("Copy Cyber6 link", "کپی لینک Cyber6")
+    val importSharedTitle get() = t("Import shared config?", "کانفیگ اشتراکی اضافه شود؟")
+    fun importSharedBody(name: String) = t("Add \u201C$name\u201D to Cyber6?", "«$name» به Cyber6 اضافه شود؟")
+    val importLabel2 get() = t("Import", "افزودن")
     val saveConfFile get() = t("Save .conf file", "ساخت فایل ‎.conf‎")
     val saveMasqueFile get() = t("Save .json file", "ساخت فایل ‎.json‎")
     val exportWarning get() =

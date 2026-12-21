@@ -283,8 +283,10 @@ object ProfileParser {
         // Strip a UTF-8 BOM (it would hide the first section header)
         // and match section headers case-insensitively, like the
         // section parser itself does.
-        val t = text.removePrefix("\uFEFF").trim()
+        var t = text.removePrefix("\uFEFF").trim()
         if (t.isEmpty()) return emptyList()
+        // v3.2.0: one-tap Cyber6 share link (also inside QR).
+        ShareLink.decode(t)?.let { t = it.trim() }
         ConfigExport.parseMasqueExport(t)?.let { imported ->
             val info = MasqueProfile.parse(imported.raw) ?: return emptyList()
             return listOf(

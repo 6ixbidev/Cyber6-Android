@@ -1,0 +1,1 @@
+In-app guide in Persian and English, smart on-device connection history, share configs with QR code or link, more stable WireGuard connection, stronger auto-scan.

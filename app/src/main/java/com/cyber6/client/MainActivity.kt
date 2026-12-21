@@ -678,6 +678,38 @@ class MainActivity : Activity() {
             CoreState.engine != CoreEngine.MASQUE) return
         val live = liveProfile() ?: return
         val now = System.currentTimeMillis()
+        // v3.2.0: screen-off/Doze freezes handler timers and
+        // suspends network; idle clocks then look ancient on
+        // wake and pulses fail against a still-sleeping radio,
+        // killing a healthy WG/MASQUE tunnel minutes after the
+        // screen closed (field report). While asleep, and for
+        // a grace window after waking, never judge the tunnel:
+        // reset idle clocks and pulse failures instead.
+        val pm = getSystemService(android.os.PowerManager::class.java)
+        val asleep = pm != null &&
+            (!pm.isInteractive || pm.isDeviceIdleMode)
+        val tickGap = if (lastWatchdogTickAt == 0L) 0L
+            else now - lastWatchdogTickAt
+        lastWatchdogTickAt = now
+        if (asleep || tickGap > 10_000L) {
+            if (tickGap > 10_000L && !asleep) {
+                wakeGraceUntil = now + 45_000L
+                TaskDiag.log(this, "wake after ${tickGap / 1000}s: recovery grace")
+            }
+            lastTrafficChangeAt = now
+            lastDownloadChangeAt = now
+            pulseFailures = 0
+            pulseInFlight = false
+            if (healthFailReason.isNotEmpty() || healthChecking) {
+                clearHealthState(); refresh()
+            }
+            return
+        }
+        if (now < wakeGraceUntil) {
+            lastTrafficChangeAt = now
+            lastDownloadChangeAt = now
+            return
+        }
         val startedAt = CoreState.startedAtMillis
         if (startedAt <= 0L) return
         val sessionAge = now - startedAt
@@ -866,8 +898,8 @@ class MainActivity : Activity() {
             val ok = try {
                 conn = URL("https://cp.cloudflare.com/generate_204")
                     .openConnection() as HttpURLConnection
-                conn.connectTimeout = 2_000
-                conn.readTimeout = 2_000
+                conn.connectTimeout = 4_000
+                conn.readTimeout = 4_000
                 conn.instanceFollowRedirects = false
                 conn.setRequestProperty("User-Agent", "Cyber6 pulse")
                 conn.responseCode == 204
@@ -1099,6 +1131,14 @@ class MainActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var lastPhysicalKey: String? = null
+    // v3.2.0 local connection-history tracking (never sent out).
+    private var histPrevStatus: CoreState.Status? = null
+    private var histPrevProfileId: Long = -1L
+    private var histSessionRecorded: Long = -1L
+    private var smartBatchRetriedFor: Int = -1
+    // v3.2.0 sleep/Doze guard for the recovery watchdog.
+    private var lastWatchdogTickAt: Long = 0L
+    private var wakeGraceUntil: Long = 0L
     private var pendingPhysicalKey: String? = null
     private val networkWatchRunnable = object : Runnable {
         override fun run() {
@@ -1203,6 +1243,7 @@ class MainActivity : Activity() {
         handleSwitchIntent(intent)
         handleExternalToggleIntent(intent)
         handleOpenProfilesIntent(intent)
+        handleShareLinkIntent(intent)
         ExternalState.onCoreStateChanged(this)
         ExternalState.updateWidget(this)
         if (CoreState.status != CoreState.Status.STARTED) {
@@ -2386,6 +2427,10 @@ class MainActivity : Activity() {
                 openSettings(SettingsActivity.MODE_MASQUE)
             }
         menu.addView(drawerMasqueSettingsRow)
+        menu.addView(drawerItem(GlyphView.INFO, Guide.label, null) {
+            closeDrawer()
+            Guide.show(this)
+        })
         menu.addView(drawerItem(GlyphView.INFO, S.supportLabel, null) {
             openSettings(SettingsActivity.MODE_SUPPORT)
         })
@@ -3524,7 +3569,13 @@ class MainActivity : Activity() {
             SORT_NAME -> filtered.sortedWith(
                 compareBy(String.CASE_INSENSITIVE_ORDER) { it.name }
             )
-            else -> filtered
+            // v3.2.0: default order suggests configs that worked
+            // well on this network first (local history only);
+            // selected/pinned rules below still win.
+            else -> ConnectionHistory.suggestedOrder(
+                filtered, ConnectionHistory.load(this),
+                physicalNetworkKey()
+            )
         }
         // v0.9.4: the ✓ marker follows THIS page's family selection.
         // v1.1: MASQUE is the third family.
@@ -4025,6 +4076,7 @@ class MainActivity : Activity() {
 
     private fun refresh() {
         if (!::pages.isInitialized) return
+        recordConnectionHistory()
         pages[0].fullItems = v2rayProfiles()
         pages[1].fullItems = wgProfiles()
         pages[2].fullItems = masqueProfiles()
@@ -7029,6 +7081,7 @@ class MainActivity : Activity() {
     ) {
         smartBatches = SmartConnectPolicy.batches(eligible)
         smartBatchIndex = 0
+        smartBatchRetriedFor = -1
         if (smartBatches.isEmpty()) {
             endSmartFlow()
             startConnect(sel)
@@ -7043,7 +7096,9 @@ class MainActivity : Activity() {
             // No batch answered: fall back to the selected
             // config (or the best-ranked other config when the
             // current one is excluded, e.g. recovery switch).
-            toast(S.smartNoneNote)
+            // v3.2.0: no "no config answered" toast here — the
+            // fallback connect usually succeeds, and an error
+            // message over a successful connection is wrong.
             smartPhase = SmartPhase.CONNECTING
             smartCandidates = listOf(
                 if (excludeCurrent) {
@@ -7076,6 +7131,18 @@ class MainActivity : Activity() {
             val ranked = SmartConnectPolicy.ranked(batch, outcomes)
                 .distinctBy { SmartConnectPolicy.identityKey(it) }
             if (ranked.isEmpty()) {
+                // v3.2.0: a whole batch failing at once is
+                // usually transient (radio wake, DNS hiccup),
+                // not 20 dead configs — retest the same batch
+                // once before moving on, so a healthy config
+                // is not counted unanswered.
+                if (smartBatchRetriedFor != smartBatchIndex &&
+                    hasUnderlyingInternet()
+                ) {
+                    smartBatchRetriedFor = smartBatchIndex
+                    runSmartBatch(sel, excludeCurrent)
+                    return@runPingTest
+                }
                 smartBatchIndex++
                 runSmartBatch(sel, excludeCurrent)
                 return@runPingTest
@@ -7091,7 +7158,6 @@ class MainActivity : Activity() {
     private fun connectSmartSwitchOrder(sel: Profile, group: List<Profile>) {
         val order = SmartConnectPolicy.switchOrder(sel, group)
         if (order.isEmpty()) {
-            toast(S.smartNoneNote)
             endSmartFlow()
             startConnect(sel)
             return
@@ -7175,6 +7241,70 @@ class MainActivity : Activity() {
         handleSwitchIntent(intent)
         handleExternalToggleIntent(intent)
         handleOpenProfilesIntent(intent)
+        handleShareLinkIntent(intent)
+    }
+
+    /** v3.2.0: cyber6://import?data=... one-tap import. */
+    private fun handleShareLinkIntent(intent: Intent?) {
+        val data = intent?.data ?: return
+        if (data.scheme != "cyber6" || data.host != "import") return
+        intent.data = null
+        val text = data.toString()
+        val found = ProfileParser.parse(text)
+        if (found.isEmpty()) { toast(S.nothingRecognised); return }
+        val name = found.first().name
+        CyberDialog.builder(this)
+            .setTitle(S.importSharedTitle)
+            .setMessage(S.importSharedBody(name))
+            .setPositiveButton(S.importLabel2) { _, _ ->
+                val clean = BuiltInSubscription.sanitizeManualImport(found)
+                val (fresh, _) = ProfileDuplicates.partitionNew(profiles, clean)
+                if (fresh.isEmpty()) {
+                    toast(S.duplicateConfigError)
+                } else {
+                    profiles = (profiles + fresh).toMutableList()
+                    ProfileStore.save(this, profiles)
+                    normalizeSelections()
+                    refresh()
+                    toast(S.importedCount(fresh.size))
+                }
+            }
+            .setNegativeButton(S.cancel, null)
+            .show()
+    }
+
+    /** v3.2.0: record success/failure/drop locally, once per session. */
+    private fun recordConnectionHistory() {
+        val status = CoreState.status
+        val pid = CoreState.profileId
+        val prev = histPrevStatus
+        if (status == CoreState.Status.STARTED &&
+            histSessionRecorded != pid && pid > 0
+        ) {
+            profiles.firstOrNull { it.id == pid }?.let { prof ->
+                ConnectionHistory.recordAndSave(
+                    this, prof, physicalNetworkKey(),
+                    success = true, pingMs = prof.lastPingMs
+                )
+            }
+            histSessionRecorded = pid
+        }
+        if (status == CoreState.Status.ERROR &&
+            prev != CoreState.Status.ERROR && histPrevProfileId > 0
+        ) {
+            profiles.firstOrNull { it.id == histPrevProfileId }?.let { prof ->
+                ConnectionHistory.recordAndSave(
+                    this, prof, physicalNetworkKey(),
+                    success = false,
+                    drop = prev == CoreState.Status.STARTED,
+                    pingMs = prof.lastPingMs
+                )
+            }
+            histSessionRecorded = -1L
+        }
+        if (status == CoreState.Status.STOPPED) histSessionRecorded = -1L
+        histPrevStatus = status
+        if (pid > 0) histPrevProfileId = pid
     }
 
     private fun handleOpenProfilesIntent(intent: Intent?) {

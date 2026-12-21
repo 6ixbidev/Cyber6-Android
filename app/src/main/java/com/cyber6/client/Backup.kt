@@ -55,7 +55,9 @@ data class BackupSettings(
     val selectedMasque: Long = -1L,
     // v1.7.0: custom routing rules. Backups written before
     // v1.7.0 have no such key and restore as disabled/empty.
-    val customRouting: CustomRoutingSettings = CustomRoutingSettings()
+    val customRouting: CustomRoutingSettings = CustomRoutingSettings(),
+    // v3.2.0 local connection history (encoded entries).
+    val connHistory: String = ""
 )
 
 /** One whole backup payload. */
@@ -107,6 +109,7 @@ object BackupJson {
             .put("selectedWg", data.settings.selectedWg)
             .put("selectedMasque", data.settings.selectedMasque)
             .put("customRouting", CustomRouting.encode(data.settings.customRouting))
+            .put("connHistory", data.settings.connHistory)
         return JSONObject()
             .put("app", FORMAT_APP)
             .put("kind", FORMAT_KIND)
@@ -195,7 +198,8 @@ object BackupJson {
             selectedV2ray = settingsObj.optLong("selectedV2ray", -1L),
             selectedWg = settingsObj.optLong("selectedWg", -1L),
             selectedMasque = settingsObj.optLong("selectedMasque", -1L),
-            customRouting = customRouting
+            customRouting = customRouting,
+            connHistory = settingsObj.optString("connHistory", "")
         )
         // Older backups may carry built-in configs; drop them on
         // restore too — they are re-fetched from the built-in
@@ -237,7 +241,8 @@ object BackupManager {
                 selectedV2ray = ui.getLong(MainActivity.SEL_KEY_V2RAY, -1L),
                 selectedWg = ui.getLong(MainActivity.SEL_KEY_WG, -1L),
                 selectedMasque = ui.getLong(MainActivity.SEL_KEY_MASQUE, -1L),
-                customRouting = FeatureStore.customRouting(ctx)
+                customRouting = FeatureStore.customRouting(ctx),
+                connHistory = ConnectionHistory.encode(ConnectionHistory.load(ctx))
             ),
             createdAt = System.currentTimeMillis()
         )
@@ -261,6 +266,7 @@ object BackupManager {
         FeatureStore.setAutoConnectBoot(ctx, data.settings.autoConnectBoot)
         FeatureStore.setKillSwitch(ctx, data.settings.killSwitch)
         FeatureStore.setCustomRouting(ctx, data.settings.customRouting)
+        ConnectionHistory.save(ctx, ConnectionHistory.decode(data.settings.connHistory))
         val mode = try {
             PerAppMode.valueOf(data.settings.perAppMode)
         } catch (_: Exception) {

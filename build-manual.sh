@@ -61,8 +61,8 @@ else
   KS_ALIAS="androiddebugkey"
 fi
 
-VERSION_CODE=163
-VERSION_NAME=3.1.1
+VERSION_CODE=164
+VERSION_NAME=3.2.0
 ABIS="${ABIS:-arm64-v8a}"
 case "$ABIS" in
   "arm64-v8a") APK_NAME="Cyber6-v${VERSION_NAME}-arm64-v8a.apk" ;;

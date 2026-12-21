@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.view.Gravity
@@ -210,6 +211,27 @@ object ConfigExport {
     }
 }
 
+
+/** v3.2.0 one-tap share link: cyber6://import?data=<base64url>.
+ *  Payload is the same export text; built-in configs never
+ *  reach here because ConfigExport.forProfile returns null. */
+object ShareLink {
+    const val PREFIX = "cyber6://import?data="
+    fun encode(payloadText: String): String =
+        PREFIX + java.util.Base64.getUrlEncoder().withoutPadding()
+            .encodeToString(payloadText.toByteArray(Charsets.UTF_8))
+    fun decode(text: String): String? {
+        val t = text.trim()
+        if (!t.startsWith(PREFIX)) return null
+        val data = t.removePrefix(PREFIX).substringBefore('&').trim()
+        if (data.isEmpty() || data.length > 200_000) return null
+        return try {
+            String(java.util.Base64.getUrlDecoder().decode(data), Charsets.UTF_8)
+        } catch (_: Exception) { null }
+    }
+    fun isShareLink(text: String) = text.trim().startsWith(PREFIX)
+}
+
 /** Shared export dialog: copy / QR / optional file creation. */
 object ConfigExportUi {
 
@@ -252,6 +274,19 @@ object ConfigExportUi {
             }, LinearLayout.LayoutParams(-1, -2))
         }
         addAction(payload.copyLabel) { copy(activity, payload) }
+        addAction(S.shareLink) {
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, payload.title)
+                putExtra(Intent.EXTRA_TEXT, ShareLink.encode(payload.text))
+            }
+            activity.startActivity(Intent.createChooser(send, S.shareLink))
+        }
+        addAction(S.copyShareLink) {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText(payload.title, ShareLink.encode(payload.text)))
+            Toast.makeText(activity, S.exportCopied(S.copyShareLink), Toast.LENGTH_SHORT).show()
+        }
         addAction(S.showQr) { showQr(activity, payload) }
         if (payload.fileName != null && payload.fileLabel != null && onSaveFile != null) {
             addAction(payload.fileLabel) { onSaveFile(payload) }
@@ -276,7 +311,7 @@ object ConfigExportUi {
 
     private fun showQr(activity: Activity, payload: ExportPayload) {
         val bitmap = try {
-            qrBitmap(payload.text)
+            qrBitmap(ShareLink.encode(payload.text))
         } catch (_: WriterException) {
             Toast.makeText(
                 activity,

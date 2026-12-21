@@ -575,6 +575,7 @@ class SettingsActivity : Activity() {
             startActivity(Intent(Intent.ACTION_VIEW,
                 android.net.Uri.parse("https://github.com/6ixbidev/Cyber6-Android")))
         }
+        row(card, Guide.label, Guide.sub, null) { Guide.show(this) }
         row(card, S.checkUpdatesLabel, null, null) {
             UpdateChecker.check(this)
         }
